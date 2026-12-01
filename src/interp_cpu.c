@@ -1,0 +1,1258 @@
+/*
+ * interp_cpu.c - run an XBE's x86 code in the portable interpreter
+ * (xbox360/core/x86.c) on the xboxrecomp runtime. Same interface as
+ * native_cpu.c (native_cpu.h), so main.c and the runtime cannot tell the two
+ * apart; build with -DXBELOADER_CPU=interp.
+ *
+ * This is the Xbox 360 configuration, run on the PC first: the 360 cannot
+ * execute x86, so there the interpreter (later a JIT) is the only CPU. On the
+ * PC it runs against the very same runtime as native mode, which makes native
+ * xbeloader the reference for every difference.
+ *
+ *   guest memory   the runtime's native layout (guest VA == host address);
+ *                  the core is built with XB_GUEST_FLAT. Device registers go
+ *                  through xbox_MmioRead/Write instead of faulting.
+ *   kernel calls   the bridge filled the import thunks with its synthetic VAs
+ *                  (0xFE000000 + slot * 4). The interpreter stops before
+ *                  fetching there and we call the bridge exactly as
+ *                  native_kernel_call does.
+ *   guest calls    recomp_lookup(va) returns a host trampoline that enters
+ *                  interp_call(va); the routine returns to INTERP_RETURN_VA,
+ *                  which also stops the interpreter.
+ *
+ * One host thread per guest thread, as natively; each has its own X86 state.
+ */
+#define _GNU_SOURCE
+#include "native_cpu.h"
+
+#include <pthread.h>
+#include <sched.h>
+#include <setjmp.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <time.h>
+#include <ucontext.h>
+#if defined(__XSDK__)
+#define gettid() ((int)(uintptr_t)pthread_self())
+#endif
+#include <unistd.h>
+
+#include "kernel.h"
+#include "win32_compat.h"
+#include "xbox_memory_layout.h"
+
+#include "guest.h"
+#include "x86.h"
+
+typedef void (*recomp_func_t)(void);
+
+extern RECOMP_TLS uint32_t g_eax, g_ecx, g_edx, g_esp;
+extern RECOMP_TLS uint32_t g_ebx, g_esi, g_edi, g_ebp;
+extern recomp_func_t recomp_lookup_kernel(uint32_t xbox_va);
+extern uint32_t xbox_VblankCount(void);
+
+#include "xbox_va.h"
+
+#define G32(va) (xbox_le32((const void *)(xbox_va_ptr((uint32_t)(va)))))
+
+/* The kernel's synthetic thunk VAs start at 0xFE000000; the return sentinel
+ * sits where native mode's gate page is. Nothing is ever fetched from either:
+ * the interpreter stops on entering the window. */
+#define INTERP_KWIN_BASE   0xFE000000u
+#define INTERP_RETURN_VA   (NATIVE_GATE_VA + 0x60u)
+#define INTERP_KWIN_SIZE   (INTERP_RETURN_VA + 4u - INTERP_KWIN_BASE)
+
+/* Instructions per x86_run slice: how often a thread looks at a pending
+ * SuspendThread when it makes no kernel calls. */
+#define INTERP_SLICE  20000u
+
+#define MAX_DEPTH 16
+
+#if defined(__XSDK__)
+/* The Xbox 360: guest code runs on the x86 -> PowerPC JIT (xbox360/jit),
+ * which hands what it doesn't translate to the interpreter. One guest thread
+ * at a time inside it (s_jit_lock); slices end at kernel calls, so a thread
+ * holds it for at most INTERP_SLICE instructions. RECOMP_JIT=0: interpreter
+ * only. The code pool is the title's .jit section (xsdk's GUIDE.md). */
+#include "jit.h"
+#include <xsdk/jit.h>
+__asm__(".section .jit,\"awx\",@nobits\n.balign 0x10000\n.skip 0x1000000\n.previous\n");
+static int s_jit;
+/* The JIT lock, handed over in arrival order (a ticket lock). A plain mutex
+ * goes back to the thread that just let it go: a thread ending one slice
+ * takes the next at once, and two busy guest threads (Morrowind's video and
+ * audio decoders) held the main thread off for half a second at a time --
+ * the menu's stutter. Here a thread wanting it back queues behind those
+ * already waiting. RECOMP_JIT_FAIR=0: the plain mutex. */
+/*
+ * Turns, not slices. Handing the lock over at every kernel call cost the
+ * caller a trip round the queue -- ~0.4 ms behind the others' slices -- and
+ * a vblank DPC that runs 20 us spent 0.8 ms waiting; the main thread, which
+ * makes kernel calls all frame, waited 90% of a stall. A thread's turn now
+ * lasts s_jit_quantum_ns: when it stops for a kernel call that cannot block,
+ * or at the end of a slice, the lock stays reserved for it for
+ * s_jit_reserve_ns and it takes it straight back. A call that can block, or
+ * a turn used up, hands over at once; a reservation not taken back in time
+ * (a bridge blocked where it usually does not) is ended by the next waiter.
+ * RECOMP_JIT_QUANTUM_US (default 1000; 0 = hand over at every stop, as
+ * before), RECOMP_JIT_RESERVE_US (default 200).
+ */
+enum { JL_FREE, JL_HELD, JL_RESERVED };
+static pthread_mutex_t s_jit_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t s_jit_turn = PTHREAD_COND_INITIALIZER;
+static unsigned s_jit_next, s_jit_serving;
+static int s_jit_fair = -1, s_jl_state;
+static const void *s_jl_owner;
+static uint64_t s_jl_turn0, s_jl_until, s_jit_quantum_ns, s_jit_reserve_ns;
+static __thread char t_jl_token;    /* its address names the thread */
+static __thread int t_jl_retook;    /* took the lock back from a reservation */
+static uint64_t jl_now(void);
+extern int xbox_KernelSlotMayBlock(uint32_t slot);
+
+static void jit_lock(void)
+{
+    unsigned me;
+    if (s_jit_fair < 0) {
+        const char *e = getenv("RECOMP_JIT_FAIR");
+        const char *q = getenv("RECOMP_JIT_QUANTUM_US");
+        const char *r = getenv("RECOMP_JIT_RESERVE_US");
+        s_jit_quantum_ns = (q && *q ? strtoull(q, NULL, 10) : 1000) * 1000ull;
+        s_jit_reserve_ns = (r && *r ? strtoull(r, NULL, 10) : 200) * 1000ull;
+        s_jit_fair = !(e && e[0] == '0');
+    }
+    pthread_mutex_lock(&s_jit_lock);
+    if (!s_jit_fair)
+        return;                     /* held: the mutex is the lock */
+    t_jl_retook = 0;
+    if (s_jl_state == JL_RESERVED && s_jl_owner == &t_jl_token) {
+        s_jl_state = JL_HELD;       /* our turn goes on */
+        t_jl_retook = 1;
+        pthread_mutex_unlock(&s_jit_lock);
+        return;
+    }
+    me = s_jit_next++;
+    for (;;) {
+        if (s_jl_state == JL_RESERVED && me == s_jit_serving + 1
+            && jl_now() >= s_jl_until) {
+            s_jit_serving++;        /* its holder did not come back in time */
+            s_jl_state = JL_FREE;
+            pthread_cond_broadcast(&s_jit_turn);
+        }
+        if (me == s_jit_serving && s_jl_state == JL_FREE)
+            break;
+        if (me == s_jit_serving + 1) {
+            /* next in line: watch the holder's reservation, which is made
+             * without waking anyone */
+            struct timespec ts;
+            uint64_t now = jl_now();
+            uint64_t left = (s_jl_state == JL_RESERVED && s_jl_until > now
+                             ? s_jl_until - now : s_jit_reserve_ns) + 50000;
+            clock_gettime(CLOCK_REALTIME, &ts);
+            ts.tv_nsec += (long)(left % 1000000000ull);
+            ts.tv_sec += (time_t)(left / 1000000000ull) + ts.tv_nsec / 1000000000L;
+            ts.tv_nsec %= 1000000000L;
+            pthread_cond_timedwait(&s_jit_turn, &s_jit_lock, &ts);
+        } else {
+            pthread_cond_wait(&s_jit_turn, &s_jit_lock);
+        }
+    }
+    s_jl_state = JL_HELD;
+    s_jl_owner = &t_jl_token;
+    s_jl_turn0 = jl_now();
+    pthread_mutex_unlock(&s_jit_lock);
+}
+
+/* keep: the turn may go on if there is time left in it. */
+static void jit_unlock_turn(int keep)
+{
+    if (!s_jit_fair) {
+        pthread_mutex_unlock(&s_jit_lock);
+        return;
+    }
+    pthread_mutex_lock(&s_jit_lock);
+    if (keep && s_jit_quantum_ns && s_jit_next != s_jit_serving + 1) {
+        uint64_t now = jl_now();
+        if (now - s_jl_turn0 < s_jit_quantum_ns) {
+            s_jl_state = JL_RESERVED;
+            s_jl_until = now + s_jit_reserve_ns;
+            pthread_mutex_unlock(&s_jit_lock);
+            return;
+        }
+    } else if (keep && s_jit_quantum_ns) {
+        /* nobody waiting: keep it without a deadline to watch */
+        s_jl_state = JL_RESERVED;
+        s_jl_until = jl_now() + s_jit_reserve_ns;
+        pthread_mutex_unlock(&s_jit_lock);
+        return;
+    }
+    s_jit_serving++;
+    s_jl_state = JL_FREE;
+    s_jl_owner = NULL;
+    if (s_jit_next != s_jit_serving)
+        pthread_cond_broadcast(&s_jit_turn);
+    pthread_mutex_unlock(&s_jit_lock);
+}
+
+/* For the short critical sections outside run_slice: a thread that took the
+ * lock back from its reservation leaves it reserved again. */
+static void jit_unlock(void)
+{
+    jit_unlock_turn(t_jl_retook);
+}
+
+static uint64_t jl_now(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+}
+
+static void jit_code_written(uint32_t va, uint32_t len)
+{
+    jit_lock();
+    jit_invalidate(va, len);
+    jit_unlock();
+}
+
+static void jit_mem_changed_hook(void)
+{
+    jit_lock();
+    jit_mem_changed();
+    jit_unlock();
+}
+
+static void jit_dump_line(const char *line) { fprintf(stderr, "%s\n", line); }
+
+static void jit_setup(void)
+{
+    const char *e = getenv("RECOMP_JIT");
+    void *base = NULL;
+    size_t bytes = 0;
+    if (e && atoi(e) == 0) {
+        fprintf(stderr, "[jit] off (RECOMP_JIT=0): interpreter only\n");
+        return;
+    }
+    if (getenv("RECOMP_JIT_DEBUG") && atoi(getenv("RECOMP_JIT_DEBUG")))
+        jit_set_debug(1);
+    xsdk_jit_pool(&base, &bytes);
+    if (!bytes || jit_init(base, bytes)) {
+        fprintf(stderr, "[jit] off: no code pool (%u bytes at %p)\n", (unsigned)bytes, base);
+        return;
+    }
+    g_xbox_code_written = jit_code_written;
+    g_xbox_mem_changed = jit_mem_changed_hook;
+    s_jit = 1;
+    fprintf(stderr, "[jit] x86 -> PowerPC JIT on: %u KB code pool at %p\n", (unsigned)(bytes >> 10), base);
+}
+
+static void stall_where(X86 *c, int where);
+static uint64_t stall_now(void);
+static void stall_hold(X86 *c, uint64_t ns);
+static void stall_wait(X86 *c, uint64_t ns);
+static void stall_budget_eip(X86 *c, uint64_t ns);
+
+/* This thread's time waiting for and holding the JIT lock, and slices. */
+static __thread uint64_t t_wait_ns, t_hold_ns, t_slices;
+
+static X86Stop run_slice(X86 *c, uint64_t n)
+{
+    X86Stop s;
+    if (!s_jit)
+        return x86_run(c, n);
+    stall_where(c, 1);
+    {
+        uint64_t w0 = stall_now(), t0;
+        jit_lock();
+        stall_where(c, 4);
+        t0 = stall_now();
+        s = jit_run(c, n);
+        stall_hold(c, stall_now() - t0);
+        t_wait_ns += t0 - w0;
+        stall_wait(c, t0 - w0);
+        if (s == X86_STOP_BUDGET)
+            stall_budget_eip(c, stall_now() - t0);
+        t_hold_ns += stall_now() - t0;
+        t_slices++;
+    }
+    stall_where(c, 0);
+    /* Keep the turn through a kernel call that cannot block, and between
+     * slices; hand over at one that can. */
+    if (s == X86_STOP_BUDGET
+        || (s == X86_STOP_KERNEL && c->eip >= INTERP_KWIN_BASE
+            && c->eip != INTERP_RETURN_VA    /* a callback done: often for good */
+            && !xbox_KernelSlotMayBlock((c->eip - INTERP_KWIN_BASE) / 4u))) {
+        jit_unlock_turn(1);
+        return s;
+    }
+    jit_unlock_turn(0);
+    return s;
+}
+#else
+#define run_slice x86_run
+#endif
+
+typedef struct InterpThread InterpThread;
+struct InterpThread {
+    X86 cpu;
+    /* RECOMP_STALL_PROF: where this thread is, for the sampler (stall_sampler) */
+    volatile int where;              /* 0 guest code, 1 waiting for the JIT, 2 kernel call */
+    volatile uint32_t kslot;         /* the kernel call's thunk slot */
+    int sid;                         /* index in s_sthreads */
+    uint32_t first_va;               /* the first guest routine it called */
+    uint64_t stat_t0, stat_i0;       /* RECOMP_INTERP_STATS */
+    uint32_t stat_eips[8];
+    unsigned stat_n, stat_kcalls;
+    uint32_t stat_gpu[2][20];        /* GPU thread state at each sample: all, spinning */
+    int depth;
+    uint32_t entry_esp[MAX_DEPTH];   /* guest esp at each nested interp_call */
+    jmp_buf *level[MAX_DEPTH];       /* to unwind a call that never returns */
+    uint32_t unwind_to;              /* depth a longjmp is unwinding to */
+};
+static void stall_register(InterpThread *t);
+/* cpu is the first member: the thread from its X86 */
+static void stall_where(X86 *c, int where) { ((InterpThread *)c)->where = where; }
+/* the longest single hold of the JIT lock since the last stall report */
+static volatile uint64_t s_hold_max;
+static volatile int s_hold_sid = -1;
+static unsigned s_holds_5ms;
+static uint64_t stall_now(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+}
+static uint64_t s_hold_tot[16], s_hold_n[16], s_wait_tot[16], s_win0;
+/* The eip at each slice that ran out of budget: a sample per INTERP_SLICE
+ * instructions, exact where the sampler's eip (stale inside chained JIT
+ * code) is not. */
+#define BEIP_RING 65536
+static struct { uint64_t t; uint32_t eip, us; int sid; } s_beip[BEIP_RING];
+static volatile uint32_t s_beip_head;
+static int s_beip_on = -1;
+static void stall_budget_eip(X86 *c, uint64_t ns)
+{
+    uint32_t h;
+    if (s_beip_on < 0) {
+        const char *e = getenv("RECOMP_STALL_PROF");
+        s_beip_on = e && e[0] == '1';
+    }
+    if (!s_beip_on)
+        return;
+    h = __sync_fetch_and_add(&s_beip_head, 1) & (BEIP_RING - 1);
+    s_beip[h].t = stall_now();
+    s_beip[h].eip = c->eip;
+    s_beip[h].sid = ((InterpThread *)c)->sid;
+    s_beip[h].us = (uint32_t)(ns / 1000);
+}
+static void stall_wait(X86 *c, uint64_t ns)
+{
+    int sid = ((InterpThread *)c)->sid;
+    if (sid >= 0 && sid < 16) s_wait_tot[sid] += ns;
+}
+static void stall_hold(X86 *c, uint64_t ns)
+{
+    int sid = ((InterpThread *)c)->sid;
+    if (sid >= 0 && sid < 16) { s_hold_tot[sid] += ns; s_hold_n[sid]++; }
+    if (ns > 5000000ull) s_holds_5ms++;
+    if (ns > s_hold_max) { s_hold_max = ns; s_hold_sid = ((InterpThread *)c)->sid; }
+}
+
+static Guest s_guest;
+static int s_stats;
+static __thread InterpThread *t_self;
+
+/* ── Guest hooks ─────────────────────────────────────────── */
+
+static int g_mmio_rd(void *user, uint32_t va, int sz, uint32_t *out)
+{
+    uint64_t v;
+    (void)user;
+    if (!xbox_MmioRead(va, sz, &v))
+        return 0;
+    *out = (uint32_t)v;
+    return 1;
+}
+
+static int g_mmio_wr(void *user, uint32_t va, int sz, uint32_t val)
+{
+    (void)user;
+    return xbox_MmioWrite(va, sz, val);
+}
+
+/* The console's 733.33 MHz counter, on the host's monotonic clock (what
+ * native mode's rdtsc trap answers). */
+static uint64_t guest_tsc(void *user)
+{
+    struct timespec ts;
+    (void)user;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 733333333ull
+         + (uint64_t)ts.tv_nsec * 733333333ull / 1000000000ull;
+}
+
+/* See io_in8 in native_cpu.c: 0x80C0 bit 5 is the video field. */
+static uint32_t guest_io_in(void *user, uint32_t port, int size)
+{
+    (void)user;
+    if (size == 1 && port == 0x80C0)
+        return (xbox_VblankCount() & 1u) << 5;
+    return 0;
+}
+
+/* The TIB this thread's guest code sees through fs: (see native_cpu.c). */
+static uint32_t guest_tib(void)
+{
+    return g_fs_base == XBOX_TIB_MAIN ? g_xbox_tib_main : g_fs_base;
+}
+
+static InterpThread *self(void)
+{
+    InterpThread *t = t_self;
+    if (t)
+        return t;
+    {
+        /* 16-aligned (X86's xmm: the 360 JIT keeps them in VMX registers);
+         * never freed, like the rest of a thread's state */
+        char *raw = (char *)calloc(1, sizeof *t + 15);
+        t = raw ? (InterpThread *)(((uintptr_t)raw + 15) & ~(uintptr_t)15) : NULL;
+    }
+    if (!t) {
+        fprintf(stderr, "[interp] out of memory for thread state\n");
+        abort();
+    }
+    x86_init(&t->cpu, &s_guest);
+    t->cpu.kernel_base = INTERP_KWIN_BASE;
+    t->cpu.kernel_size = INTERP_KWIN_SIZE;
+    t->cpu.rdtsc = guest_tsc;
+    t->cpu.io_in = guest_io_in;
+    t->cpu.fcw = 0x027F;            /* XDK CRT: 53-bit precision, masked */
+    t->cpu.mxcsr = 0x1F80;
+    t_self = t;
+    stall_register(t);
+    return t;
+}
+
+/* ── Diagnostics ─────────────────────────────────────────── */
+
+static void report_stop(const X86 *c, const char *why)
+{
+    static volatile int reported;
+    int i;
+    if (__atomic_exchange_n(&reported, 1, __ATOMIC_SEQ_CST))
+        return;
+    fprintf(stderr, "[CRASH] %s in guest code at eip=0x%08X (stop %s, info 0x%X, address 0x%08X)\n",
+            why, c->stop_eip, x86_stop_name(c->stop), c->stop_info, c->fault_addr);
+#if defined(__XSDK__)
+    if (s_jit)
+        jit_debug_dump(jit_dump_line);
+#endif
+    fprintf(stderr, "  eax=%08X ecx=%08X edx=%08X ebx=%08X\n"
+                    "  esp=%08X ebp=%08X esi=%08X edi=%08X eflags=%08X fs=%08X\n",
+            c->r[X86_EAX], c->r[X86_ECX], c->r[X86_EDX], c->r[X86_EBX],
+            c->r[X86_ESP], c->r[X86_EBP], c->r[X86_ESI], c->r[X86_EDI],
+            c->eflags, c->fs_base);
+    if (c->stop_eip >= 0x10000u && c->stop_eip < 0xF0000000u) {
+        fprintf(stderr, "  code:");
+        for (i = 0; i < 12; i++)
+            fprintf(stderr, " %02X", *XBOX_VA8(c->stop_eip + i));
+        fprintf(stderr, "\n");
+    }
+    if (c->r[X86_ESP] >= 0x10000u && c->r[X86_ESP] < 0xF0000000u) {
+        fprintf(stderr, "  stack:");
+        for (i = 0; i < 12; i++)
+            fprintf(stderr, " %08X", G32(c->r[X86_ESP] + i * 4));
+        fprintf(stderr, "\n");
+    }
+    fflush(stderr);
+}
+
+/* int 2Dh, the NT debug service (see emulate_privileged in native_cpu.c). */
+static void debug_service(X86 *c)
+{
+    uint32_t eip = c->stop_eip;
+    if (c->r[X86_EAX] == 1 && c->r[X86_ECX] >= 0x10000u) {
+        const char *s = (const char *)XBOX_VA8(c->r[X86_ECX]);
+        uint32_t n = c->r[X86_EDX] & 0xFFFF, i;
+        const uint16_t hdr[2] = { xbox_le16(s), xbox_le16(s + 2) };   /* ANSI_STRING lengths */
+        uint32_t buf = xbox_le32((const void *)((s + 4)));
+        char line[512];
+        if (hdr[0] && hdr[0] <= hdr[1] && buf >= 0x10000u && buf < 0xF0000000u) {
+            s = (const char *)XBOX_VA8(buf);
+            n = hdr[0];
+        }
+        if (n >= sizeof line) n = sizeof line - 1;
+        for (i = 0; i < n; i++)
+            line[i] = (s[i] == '\n' || s[i] == '\r' || (unsigned char)s[i] >= 0x20) ? s[i] : '.';
+        while (i && (line[i - 1] == '\n' || line[i - 1] == '\r')) i--;
+        line[i] = 0;
+        fprintf(stderr, "[DbgPrint] %s\n", line);
+    }
+    c->r[X86_EAX] = 0;
+    c->eip = eip + (*XBOX_VA8(eip + 2) == 0xCC ? 3 : 2);
+}
+
+/* ── Kernel calls ────────────────────────────────────────── */
+
+static void kernel_call(InterpThread *t)
+{
+    X86 *c = &t->cpu;
+    uint32_t slot_va = c->eip;
+    uint32_t ret = G32(c->r[X86_ESP]);
+    uint32_t ebx = c->r[X86_EBX], esi = c->r[X86_ESI];
+    uint32_t edi = c->r[X86_EDI], ebp = c->r[X86_EBP];
+    recomp_func_t fn;
+
+    g_esp = c->r[X86_ESP];
+    g_ecx = c->r[X86_ECX]; g_edx = c->r[X86_EDX]; g_ebx = ebx;
+    g_esi = esi; g_edi = edi; g_ebp = ebp;
+    g_eax = 0;
+    fn = recomp_lookup_kernel(slot_va);
+    t->kslot = (slot_va - 0xFE000000u) / 4u;
+    t->where = 2;
+    if (fn) {
+        fn();
+    } else {
+        fprintf(stderr, "[interp] call into the kernel window at 0x%08X: no export\n", slot_va);
+        g_esp += 4;
+    }
+    t->where = 0;
+    if (t->depth == 1 && w32_SuspendPending() && xbox_IrqlIsPassive())
+        w32_SuspendPark();
+    c->r[X86_EAX] = g_eax;
+    c->r[X86_EDX] = g_edx;
+    c->r[X86_ECX] = g_ecx;
+    c->r[X86_EBX] = ebx; c->r[X86_ESI] = esi;
+    c->r[X86_EDI] = edi; c->r[X86_EBP] = ebp;
+    c->r[X86_ESP] = g_esp;      /* past the return address and stdcall args */
+    c->eip = ret;
+    c->fs_base = guest_tib();   /* the bridge may have set up this thread's TIB */
+}
+
+/* A nested call that will never return (see native_kernel_call): an
+ * exception handler the kernel called finished by jumping into a frame of an
+ * outer level. Hand the guest state to the outermost level it is now inside
+ * and drop the host frames in between. */
+static void maybe_unwind(InterpThread *t)
+{
+    uint32_t esp = t->cpu.r[X86_ESP];
+    int d = t->depth;
+    while (d > 1 && d <= MAX_DEPTH) {
+        uint32_t e = t->entry_esp[d - 1];
+        if (!(esp > e && esp - e < 0x100000u))
+            break;
+        d--;
+    }
+    if (d != t->depth) {
+        t->unwind_to = (uint32_t)d;
+        longjmp(*t->level[d - 1], 1);
+    }
+}
+
+/* ── Guest calls (recomp ABI in, interpreter out) ─────────── */
+
+static uint64_t now_ns(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+}
+
+/* RECOMP_STALL_PROF=1: a thread samples every guest thread's state each
+ * millisecond into a ring; xbox_stall_report (called by the Vulkan back end
+ * for a frame that ran long) prints what the guest was doing meanwhile. */
+#define STALL_THREADS 32
+#define STALL_RING 65536
+typedef struct { uint64_t t; uint32_t eip, kslot; uint8_t sid, where, gpu; } StallSample;
+static InterpThread *s_sthreads[STALL_THREADS];
+static int s_nsthreads;
+static StallSample *s_sring;
+static volatile uint32_t s_shead;
+extern volatile int g_jit_translating __attribute__((weak));
+
+static void *stall_sampler(void *arg)
+{
+    (void)arg;
+    for (;;) {
+        struct timespec d = { 0, 1000000 };
+        uint64_t now = now_ns();
+        int i, n = s_nsthreads;
+        for (i = 0; i < n; i++) {
+            InterpThread *t = s_sthreads[i];
+            StallSample *e = &s_sring[s_shead++ & (STALL_RING - 1)];
+            int w = t->where;
+            if (w == 4 && &g_jit_translating && g_jit_translating)
+                w = 3;              /* translating (or another thread is, while this one runs) */
+            e->t = now; e->sid = (uint8_t)i; e->where = (uint8_t)w;
+            e->kslot = t->kslot; e->eip = t->cpu.eip;
+            { extern volatile int g_nv2a_gpu_state; int g = g_nv2a_gpu_state; e->gpu = (uint8_t)(g < 0 ? 0 : g > 31 ? 31 : g); }
+        }
+        nanosleep(&d, NULL);
+    }
+    return NULL;
+}
+
+/* For the kernel's ISR/DPC statistics (RECOMP_ISR_STATS): this thread's
+ * guest instructions, and the JIT's interpreted instructions, slow-path and
+ * MMIO accesses so far. */
+void xbox_guest_counters(uint64_t out[4])
+{
+    InterpThread *t = t_self;
+    (void)t;
+#if defined(__XSDK__)
+    out[0] = t_slices;
+    out[1] = t_wait_ns;
+    out[2] = t_hold_ns;
+    out[3] = g_jit_stats.mmio;
+#else
+    out[0] = out[1] = out[2] = out[3] = 0;
+#endif
+}
+
+void xbox_stall_report(double t0_s, double t1_s)
+{
+    uint64_t a = (uint64_t)(t0_s * 1e9), b = (uint64_t)(t1_s * 1e9);
+    uint32_t head = s_shead, i, k;
+    /* per thread: counts of guest / jit wait / translating, and kernel slots */
+    struct { unsigned n[4]; uint32_t ks[8], kc[8], eip[4]; unsigned ne; } h[STALL_THREADS];
+    unsigned gpu[32];
+    if (!s_sring)
+        return;
+    memset(h, 0, sizeof h);
+    memset(gpu, 0, sizeof gpu);
+    for (i = 0; i < STALL_RING && i < head; i++) {
+        const StallSample *e = &s_sring[(head - 1 - i) & (STALL_RING - 1)];
+        if (e->t < a) break;
+        if (e->t > b || e->sid >= STALL_THREADS) continue;
+        if (e->sid == 0) gpu[e->gpu]++;
+        if (e->where == 2) {
+            for (k = 0; k < 8 && h[e->sid].kc[k] && h[e->sid].ks[k] != e->kslot; k++) ;
+            if (k < 8) { h[e->sid].ks[k] = e->kslot; h[e->sid].kc[k]++; }
+        } else {
+            h[e->sid].n[e->where == 4 ? 2 : e->where & 3]++;
+            if (e->where == 4 && h[e->sid].ne < 4) h[e->sid].eip[h[e->sid].ne++] = e->eip;
+        }
+    }
+    fprintf(stderr, "[stall] %.0f ms frame: longest JIT hold %.1f ms by t%d, holds over 5 ms %u",
+            (t1_s - t0_s) * 1e3, s_hold_max / 1e6, s_hold_sid, s_holds_5ms);
+    s_hold_max = 0; s_hold_sid = -1; s_holds_5ms = 0;
+    {
+        uint64_t now = stall_now();
+        fprintf(stderr, " | window %.0f ms", s_win0 ? (now - s_win0) / 1e6 : 0.0);
+        s_win0 = now;
+    }
+    {
+        /* the main thread's slices in the window, by 256-byte region */
+        enum { NB = 64 };
+        uint32_t key[NB], cnt[NB], tot = 0, j, n = 0, head2 = s_beip_head;
+        for (j = 0; j < BEIP_RING && j < head2; j++) {
+            uint32_t q = (head2 - 1 - j) & (BEIP_RING - 1), kk;
+            if (s_beip[q].t < a) break;
+            if (s_beip[q].t > b || s_beip[q].sid != 0) continue;
+            kk = s_beip[q].eip & ~0xFFu;
+            tot++;
+            for (k = 0; k < n && key[k] != kk; k++) ;
+            if (k == n && n < NB) { key[n] = kk; cnt[n++] = 0; }
+            if (k < n) cnt[k] += s_beip[q].us;
+        }
+        fprintf(stderr, " | t0 slices %u, ms by region:", tot);
+        for (j = 0; j < 12 && n; j++) {
+            uint32_t best = 0;
+            for (k = 1; k < n; k++) if (cnt[k] > cnt[best]) best = k;
+            if (!cnt[best]) break;
+            fprintf(stderr, " %08X:%u", key[best], cnt[best] / 1000);
+            cnt[best] = 0;
+        }
+    }
+    fprintf(stderr, " | gpu");
+    for (k = 0; k < 32; k++)
+        if (gpu[k]) fprintf(stderr, " s%u:%u", k, gpu[k]);
+    for (i = 0; i < (uint32_t)s_nsthreads && i < STALL_THREADS; i++) {
+        unsigned tot = h[i].n[0] + h[i].n[1] + h[i].n[2] + h[i].n[3];
+        for (k = 0; k < 8; k++) tot += h[i].kc[k];
+        if (!tot) continue;
+        if (i < 16) {
+            fprintf(stderr, " | t%u held %.0f ms in %llu, waited %.0f ms", i, s_hold_tot[i] / 1e6, (unsigned long long)s_hold_n[i], s_wait_tot[i] / 1e6);
+            s_hold_tot[i] = s_hold_n[i] = s_wait_tot[i] = 0;
+        }
+        fprintf(stderr, " (%08X) jit %u other %u jitwait %u xlate %u", s_sthreads[i]->first_va, h[i].n[2], h[i].n[0], h[i].n[1], h[i].n[3]);
+        for (k = 0; k < 8 && h[i].kc[k]; k++)
+            fprintf(stderr, " k%u:%u", h[i].ks[k], h[i].kc[k]);
+        if (h[i].ne) fprintf(stderr, " eip %08X", h[i].eip[0]);
+    }
+    fprintf(stderr, "\n");
+}
+
+static void stall_register(InterpThread *t)
+{
+    static int on = -1;
+    static pthread_mutex_t m = PTHREAD_MUTEX_INITIALIZER;
+    if (on < 0) {
+        const char *e = getenv("RECOMP_STALL_PROF");
+        on = e && e[0] == '1';
+    }
+    if (!on)
+        return;
+    pthread_mutex_lock(&m);
+    if (!s_sring) {
+        pthread_t th;
+        s_sring = (StallSample *)calloc(STALL_RING, sizeof *s_sring);
+        if (s_sring)
+            pthread_create(&th, NULL, stall_sampler, NULL);
+    }
+    if (s_nsthreads < STALL_THREADS) {
+        t->sid = s_nsthreads;
+        s_sthreads[s_nsthreads] = t;
+        s_nsthreads++;
+    }
+    pthread_mutex_unlock(&m);
+}
+
+static int s_trace;   /* RECOMP_INTERP_TRACE: instructions left to trace */
+
+/* RECOMP_INTERP_STATS=1: every 2 s per thread, its speed and where it is. */
+static void stats_slice(InterpThread *t)
+{
+    uint64_t now;
+    {
+        /* the GPU thread's state as this guest thread sees it (nv2a_backend.h) */
+        extern volatile int g_nv2a_gpu_state;
+        int st = g_nv2a_gpu_state;
+        if (st < 0 || st >= 20) st = 19;
+        t->stat_gpu[0][st]++;
+        if (t->stat_n && t->stat_eips[(t->stat_n - 1) & 7] == t->cpu.eip)
+            t->stat_gpu[1][st]++;
+    }
+    t->stat_eips[t->stat_n++ & 7] = t->cpu.eip;
+    if ((t->stat_n & 63) != 0)
+        return;
+    now = now_ns();
+    if (!t->stat_t0) {
+        t->stat_t0 = now;
+        t->stat_i0 = t->cpu.icount;
+        return;
+    }
+    if (now - t->stat_t0 < 2000000000ull)
+        return;
+    fprintf(stderr, "[interp] tid %d: %.1f MIPS, %u kernel calls, eips %08X %08X %08X %08X\n",
+            (int)gettid(), (double)(t->cpu.icount - t->stat_i0) * 1000.0 / (double)(now - t->stat_t0),
+            t->stat_kcalls, t->stat_eips[0], t->stat_eips[1], t->stat_eips[2], t->stat_eips[3]);
+    fprintf(stderr, "[interp]   eax %08X ecx %08X edx %08X ebx %08X esp %08X ebp %08X esi %08X edi %08X\n",
+            t->cpu.r[0], t->cpu.r[1], t->cpu.r[2], t->cpu.r[3],
+            t->cpu.r[4], t->cpu.r[5], t->cpu.r[6], t->cpu.r[7]);
+    {
+        int k, i;
+        for (k = 0; k < 2; k++) {
+            fprintf(stderr, "[interp]   gpu state (%s):", k ? "guest spinning" : "all samples");
+            for (i = 0; i < 20; i++)
+                if (t->stat_gpu[k][i]) fprintf(stderr, " %d=%u", i, t->stat_gpu[k][i]);
+            fprintf(stderr, "\n");
+        }
+        memset(t->stat_gpu, 0, sizeof t->stat_gpu);
+    }
+#if defined(__XSDK__)
+    if (s_jit)
+        fprintf(stderr, "[jit] %llu blocks, %llu insns translated / %llu interpreted, %llu entries, %llu flushes, %llu code writes, %llu refound\n",
+                (unsigned long long)g_jit_stats.blocks, (unsigned long long)g_jit_stats.insns_jit,
+                (unsigned long long)g_jit_stats.insns_interp, (unsigned long long)g_jit_stats.enters,
+                (unsigned long long)g_jit_stats.flushes, (unsigned long long)g_jit_stats.smc,
+                (unsigned long long)g_jit_stats.refound);
+    if (s_jit) {
+        jit_lock();
+        jit_report(jit_dump_line);
+        jit_unlock();
+    }
+#endif
+    t->stat_t0 = now;
+    t->stat_i0 = t->cpu.icount;
+    t->stat_kcalls = 0;
+}
+
+/* Runs the guest until it returns to INTERP_RETURN_VA at this level. */
+static void run_level(InterpThread *t)
+{
+    X86 *c = &t->cpu;
+    for (;;) {
+        X86Stop s;
+        /* RECOMP_INTERP_TRACE=N: the first N instructions, one at a time,
+         * with the registers before each (bring-up on a new host). */
+        if (s_trace > 0) {
+            s_trace--;
+            fprintf(stderr, "[trace] %08X eax %08X ecx %08X edx %08X ebx %08X esp %08X ebp %08X esi %08X edi %08X\n",
+                    c->eip, c->r[0], c->r[1], c->r[2], c->r[3], c->r[4], c->r[5], c->r[6], c->r[7]);
+            s = x86_run(c, 1);
+        } else {
+            s = run_slice(c, INTERP_SLICE);
+        }
+        switch (s) {
+        case X86_STOP_BUDGET:
+            if (s_stats)
+                stats_slice(t);
+            if (t->depth == 1 && w32_SuspendPending() && xbox_IrqlIsPassive())
+                w32_SuspendPark();
+            continue;
+        case X86_STOP_KERNEL:
+            if (c->eip == INTERP_RETURN_VA)
+                return;
+            kernel_call(t);
+            t->stat_kcalls++;
+            if (t->depth > 1)
+                maybe_unwind(t);
+            continue;
+        case X86_STOP_INT:
+            if (c->stop_info == 0x2D) {
+                debug_service(c);
+                continue;
+            }
+            report_stop(c, "software interrupt");
+            abort();
+        case X86_STOP_HLT:
+            c->eip = c->stop_eip + 1;
+            sched_yield();
+            continue;
+        case X86_STOP_INT3:
+            report_stop(c, "breakpoint (int3)");
+            abort();
+        case X86_STOP_FAULT:
+            report_stop(c, "Segmentation fault");
+            abort();
+        case X86_STOP_UNSUPPORTED:
+            report_stop(c, "unsupported instruction");
+            abort();
+        case X86_STOP_UD:
+            report_stop(c, "invalid opcode");
+            abort();
+        case X86_STOP_DIVIDE:
+            report_stop(c, "divide error");
+            abort();
+        default:
+            report_stop(c, "unexpected stop");
+            abort();
+        }
+    }
+}
+
+/* The caller pushed the arguments and a dummy return address at g_esp and
+ * set the register globals; on return g_esp is what the routine's own ret
+ * left, exactly as for a recompiled function. */
+#if defined(__XSDK__)
+/* ── RECOMP_JIT_BENCH=1: time a hot loop's JIT code on the hardware ──
+ * Before the game's first instruction: Morrowind's audio twiddle loop
+ * (0x73FF6-0x74043, x87, 24 instructions an iteration) on made-up data in
+ * the unused guest stack below ESP, with some of the JIT's checks left out
+ * by turns (jit_bench_flags), next to what a load-hit-store costs and what
+ * gcc makes of similar math. Then every translation is dropped and the
+ * scratch zeroed: the game starts as it would have. */
+#define BENCH_EIP 0x73FF6u
+#define BENCH_END 0x74043u
+#define BENCH_N 256u
+static uint32_t bench_pal(unsigned i) { unsigned b = 0x10 + (i * 37) % 0xE0; return 0x3F00003Fu | b << 8 | b << 16; }
+static uint32_t s_bench_esi, s_bench_ebp;
+static void bench_data(void)
+{
+    unsigned i;
+    for (i = 0; i < 2 * BENCH_N; i++) xbox_wr32(s_bench_esi + 4 * i, bench_pal(i));
+    xbox_wr32(s_bench_ebp - 0xC, bench_pal(1000));
+    xbox_wr32(s_bench_ebp - 0x8, bench_pal(1001));
+    xbox_wr32(s_bench_ebp - 0x4, bench_pal(1002));
+    xbox_wr32(s_bench_ebp + 0xC, bench_pal(1003));
+    xbox_wr32(s_bench_ebp + 0x10, 0x3FF0F03Fu);    /* 1.88: a stable oscillator */
+}
+static X86 s_bench_c;
+static uint16_t s_bench_cw = 0x023F;
+static double bench_run(unsigned reps, uint64_t *interp)
+{
+    X86 *c = &s_bench_c;
+    uint64_t t, tot = 0, i0 = g_jit_stats.insns_interp;
+    unsigned r;
+    for (r = 0; r < reps; r++) {
+        X86Stop s;
+        bench_data();
+        x86_init(c, &s_guest);
+        c->kernel_base = BENCH_END;
+        c->kernel_size = 1;
+        c->eip = BENCH_EIP;
+        c->r[X86_EAX] = BENCH_N;
+        c->r[X86_ESI] = s_bench_esi;
+        c->r[X86_EBP] = s_bench_ebp;
+        c->r[X86_ESP] = s_bench_ebp - 0x100;
+        c->fcw = s_bench_cw;
+        c->mxcsr = 0x1F80;
+        c->fpu_top = 6;
+        c->st[6] = 0.7;
+        c->st[7] = 0.35;
+        c->fempty = 0x3F;
+        c->fint_ok = 0;
+        t = stall_now();
+        s = jit_run(c, 1u << 30);
+        tot += stall_now() - t;
+        if (s != X86_STOP_KERNEL || c->eip != BENCH_END) {
+            fprintf(stderr, "[bench] stopped %d at %08X\n", (int)s, c->eip);
+            return -1;
+        }
+    }
+    *interp = g_jit_stats.insns_interp - i0;
+    return (double)tot / reps / BENCH_N;
+}
+static double bench_variant(unsigned flags, const char *what)
+{
+    uint64_t in;
+    double ns;
+    jit_bench_flags = flags;
+    jit_flush();
+    bench_run(20, &in);             /* translate, warm the caches */
+    ns = bench_run(400, &in);
+    fprintf(stderr, "[bench] %-34s %7.1f ns/iteration (%5.0f cycles at 3.2 GHz), %llu interpreted\n",
+            what, ns, ns * 3.2, (unsigned long long)in);
+    return ns;
+}
+/* what one store + reload of the same word costs, by a chain of dependent float adds */
+static void bench_lhs(void)
+{
+    static uint32_t buf[8] __attribute__((aligned(64)));
+    uint32_t v = 0x3F800000u;
+    double acc = 0;
+    uint64_t t0, t1, t2;
+    unsigned i, n = 2000000;
+    float f;
+    buf[1] = v;
+    t0 = stall_now();
+    for (i = 0; i < n; i++) {
+        __asm__ volatile("stw %1,0(%2)\n\tlfs %0,4(%2)" : "=f"(f) : "r"(v), "b"(buf) : "memory");
+        acc += f;
+    }
+    t1 = stall_now();
+    for (i = 0; i < n; i++) {
+        __asm__ volatile("stw %1,0(%2)\n\tlfs %0,0(%2)" : "=f"(f) : "r"(v), "b"(buf) : "memory");
+        acc += f;
+    }
+    t2 = stall_now();
+    fprintf(stderr, "[bench] store + load elsewhere %.1f ns, store + load same word %.1f ns: a load-hit-store %.0f cycles (%g)\n",
+            (double)(t1 - t0) / n, (double)(t2 - t1) / n, ((double)(t2 - t1) - (double)(t1 - t0)) / n * 3.2, acc);
+}
+/* what the JIT's ways of checking a float cost: 8 compares a round, each
+ * branched on; 8 into cr0-cr7 joined (cror) into one branch; the FPSCR read
+ * once (mffs) and its flags tested; nothing (the fmuls alone) */
+#define BENCH_CMP_N 1000000
+static void bench_fcmp(void)
+{
+    static double one = 1.0, scale = 0.999999;
+    double a = one, k = scale;
+    uint64_t t[5];
+    unsigned i;
+    t[0] = stall_now();
+    for (i = 0; i < BENCH_CMP_N; i++)
+        __asm__ volatile("fmul %0,%0,%1\n\t"
+                         "fcmpu 0,%0,%0\n\tbne- 0,1f\n\tfcmpu 0,%0,%0\n\tbne- 0,1f\n\t"
+                         "fcmpu 0,%0,%0\n\tbne- 0,1f\n\tfcmpu 0,%0,%0\n\tbne- 0,1f\n\t"
+                         "fcmpu 0,%0,%0\n\tbne- 0,1f\n\tfcmpu 0,%0,%0\n\tbne- 0,1f\n\t"
+                         "fcmpu 0,%0,%0\n\tbne- 0,1f\n\tfcmpu 0,%0,%0\n\tbne- 0,1f\n1:"
+                         : "+f"(a) : "f"(k) : "cr0");
+    t[1] = stall_now();
+    for (i = 0; i < BENCH_CMP_N; i++)
+        __asm__ volatile("fmul %0,%0,%1\n\t"
+                         "fcmpu 0,%0,%0\n\tfcmpu 1,%0,%0\n\tfcmpu 5,%0,%0\n\tfcmpu 6,%0,%0\n\t"
+                         "fcmpu 7,%0,%0\n\tfcmpu 0,%0,%0\n\tfcmpu 1,%0,%0\n\tfcmpu 5,%0,%0\n\t"
+                         "crand 2,2,6\n\tcrand 2,2,22\n\tcrand 2,2,26\n\tcrand 2,2,30\n\tbne- 0,1f\n1:"
+                         : "+f"(a) : "f"(k) : "cr0", "cr1", "cr5", "cr6", "cr7");
+    t[2] = stall_now();
+    for (i = 0; i < BENCH_CMP_N; i++) {
+        double fs;
+        __asm__ volatile("fmul %0,%0,%2\n\tfmul %0,%0,%2\n\tfmul %0,%0,%2\n\tfmul %0,%0,%2\n\t"
+                         "fmul %0,%0,%2\n\tfmul %0,%0,%2\n\tfmul %0,%0,%2\n\tfmul %0,%0,%2\n\t"
+                         "mffs %1" : "+f"(a), "=f"(fs) : "f"(k));
+    }
+    t[3] = stall_now();
+    for (i = 0; i < BENCH_CMP_N; i++)
+        __asm__ volatile("fmul %0,%0,%1\n\tfmul %0,%0,%1\n\tfmul %0,%0,%1\n\tfmul %0,%0,%1\n\t"
+                         "fmul %0,%0,%1\n\tfmul %0,%0,%1\n\tfmul %0,%0,%1\n\tfmul %0,%0,%1"
+                         : "+f"(a) : "f"(k));
+    t[4] = stall_now();
+    for (i = 0; i < BENCH_CMP_N; i++)
+        __asm__ volatile("fmul %0,%0,%1\n\tfmul %0,%0,%1\n\tfmul %0,%0,%1\n\tfmul %0,%0,%1\n\t"
+                         "fmul %0,%0,%1\n\tfmul %0,%0,%1\n\tfmul %0,%0,%1\n\tfmul %0,%0,%1\n\t"
+                         "fcmpu 0,%0,%0\n\tbne- 0,1f\n1:"
+                         : "+f"(a) : "f"(k) : "cr0");
+    {
+        double r = 3.2 / BENCH_CMP_N;
+        fprintf(stderr, "[bench] per round, cycles: 1 fmul + 8 compare-and-branch %.0f; 1 fmul + 8 compares, 1 branch %.0f;"
+                " 8 dependent fmuls %.0f; + mffs %.0f; + 1 compare-and-branch %.0f (%g)\n",
+                (t[1] - t[0]) * r, (t[2] - t[1]) * r, (t[4] - t[3]) * r, (t[3] - t[2]) * r, (double)(stall_now() - t[4]) * r, a);
+    }
+}
+/* roughly the loop's work as gcc compiles it: big-endian floats, values in registers */
+static __attribute__((noinline)) float bench_native_loop(float *b, unsigned n, float s3, float s4, float *fr)
+{
+    float w = fr[3], k = fr[4], m = fr[0], p;
+    unsigned i;
+    for (i = 0; i < n; i++) {
+        float x = b[2 * i], y = b[2 * i + 1];
+        b[2 * i] = x * s4 - y * w;
+        b[2 * i + 1] = y * s3 + x * w;
+        p = m - k * w;
+        fr[1] = p;
+        m = w;
+        w = k * s3 + s4;
+    }
+    return w + p;
+}
+static void bench_native(void)
+{
+    static float b[2 * BENCH_N], fr[5];
+    uint64_t t, tot = 0;
+    unsigned r, i;
+    float acc = 0;
+    for (r = 0; r < 400; r++) {
+        for (i = 0; i < 2 * BENCH_N; i++) b[i] = 0.5f + (float)(i % 7) * 0.1f;
+        fr[0] = 0.6f; fr[3] = 0.7f; fr[4] = 1.88f;
+        t = stall_now();
+        acc += bench_native_loop(b, BENCH_N, 0.35f, 0.7f, fr);
+        tot += stall_now() - t;
+    }
+    fprintf(stderr, "[bench] %-34s %7.1f ns/iteration (%5.0f cycles) (%g)\n", "gcc, similar math", (double)tot / 400 / BENCH_N,
+            (double)tot / 400 / BENCH_N * 3.2, (double)acc);
+}
+static void jit_bench(void)
+{
+    uint32_t base;
+    const char *e = getenv("RECOMP_JIT_BENCH");
+    if (!e || !atoi(e) || !s_jit)
+        return;
+    base = (g_esp - 0x4000) & ~0xFFFu;      /* 12 KB of stack the game has not used yet */
+    s_bench_esi = base;
+    s_bench_ebp = base + 0x2400;
+    jit_lock();
+    fprintf(stderr, "[bench] JIT timing on the hardware, scratch at 0x%08X\n", base);
+    s_bench_cw = 0x023F;                /* double precision: Morrowind's own control word */
+    bench_variant(0, "double precision (the game's)");
+    s_bench_cw = 0x007F;
+    bench_variant(0, "single precision");
+    bench_variant(JIT_BENCH_NO_RESCHK | JIT_BENCH_NO_OPCHK, "single, no checks");
+    bench_lhs();
+    bench_fcmp();
+    bench_native();
+    jit_bench_flags = 0;
+    jit_flush();
+    {
+        uint32_t a;
+        for (a = base; a < base + 0x3000; a += 4) xbox_wr32(a, 0);
+    }
+    jit_unlock();
+}
+#else
+static void jit_bench(void) {}
+#endif
+
+static void interp_call(uint32_t va)
+{
+    InterpThread *t = self();
+    X86 *c = &t->cpu;
+    uint32_t outer_r[8], outer_eip = c->eip, outer_fl = c->eflags, outer_fs = c->fs_base;
+    jmp_buf here;
+    int my_depth;
+
+    memcpy(outer_r, c->r, sizeof outer_r);
+    xbox_wr32(g_esp, INTERP_RETURN_VA);
+    c->r[X86_EAX] = g_eax; c->r[X86_ECX] = g_ecx; c->r[X86_EDX] = g_edx;
+    c->r[X86_EBX] = g_ebx; c->r[X86_ESI] = g_esi; c->r[X86_EDI] = g_edi;
+    c->r[X86_EBP] = g_ebp; c->r[X86_ESP] = g_esp;
+    c->eip = va;
+    c->fs_base = guest_tib();
+    if (t->depth >= MAX_DEPTH) {
+        fprintf(stderr, "[interp] guest calls nested deeper than %d\n", MAX_DEPTH);
+        abort();
+    }
+    {
+        static int benched;
+        if (!benched) { benched = 1; jit_bench(); }
+    }
+    if (!t->first_va) t->first_va = va;
+    t->entry_esp[t->depth] = g_esp;
+    t->level[t->depth] = &here;
+    t->depth++;
+    my_depth = t->depth;
+    if (setjmp(here)) {
+        /* An inner level unwound to this one: the guest state in c is live,
+         * and this level carries on with it. */
+        t->depth = my_depth;
+    }
+    run_level(t);
+    t->depth--;
+    g_eax = c->r[X86_EAX]; g_ecx = c->r[X86_ECX]; g_edx = c->r[X86_EDX];
+    g_ebx = c->r[X86_EBX]; g_esi = c->r[X86_ESI]; g_edi = c->r[X86_EDI];
+    g_ebp = c->r[X86_EBP]; g_esp = c->r[X86_ESP];
+    /* FPU/SSE modes are thread state and stay; the integer registers are
+     * the outer level's again. */
+    memcpy(c->r, outer_r, sizeof outer_r);
+    c->eip = outer_eip;
+    c->eflags = outer_fl;
+    c->fs_base = outer_fs;
+}
+
+/* ── Trampolines: recomp_func_t for a guest address ──────────
+ *
+ *   mov edi, va ; jmp [rip+0] ; .quad interp_call
+ *
+ * One per distinct address, kept forever. (On the 360 these become four
+ * PowerPC instructions in the xsdk .jit pool.) */
+#define TRAMP_SIZE   32
+#define TRAMP_CHUNK  (1u << 20)
+#define TRAMP_HASH   (1u << 16)
+
+static pthread_mutex_t s_tramp_lock = PTHREAD_MUTEX_INITIALIZER;
+static uint8_t *s_tramp_cur, *s_tramp_end;
+static struct { uint32_t va; recomp_func_t fn; } s_tramp_map[TRAMP_HASH];
+static unsigned s_tramp_count;
+
+#if defined(__XSDK__)
+/* The Xbox 360 can't run the x86-64 trampolines: there, each guest address
+ * gets one of 4096 C functions instead, which calls interp_call with the
+ * address its slot holds. (A PowerPC trampoline in xsdk's .jit pool can
+ * replace this if 4096 ever runs out.) */
+#define STUB_COUNT 4096u
+static uint32_t s_stub_va[STUB_COUNT];
+#define STUB_D(X, Y, Z) static void stub_##X##Y##Z(void) { interp_call(s_stub_va[0x##X##Y##Z]); }
+#define STUB_P(X, Y, Z) stub_##X##Y##Z,
+#define STUB_L1(M, X, Y) M(X,Y,0) M(X,Y,1) M(X,Y,2) M(X,Y,3) M(X,Y,4) M(X,Y,5) M(X,Y,6) M(X,Y,7) \
+                         M(X,Y,8) M(X,Y,9) M(X,Y,a) M(X,Y,b) M(X,Y,c) M(X,Y,d) M(X,Y,e) M(X,Y,f)
+#define STUB_L2(M, X) STUB_L1(M,X,0) STUB_L1(M,X,1) STUB_L1(M,X,2) STUB_L1(M,X,3) STUB_L1(M,X,4) \
+                      STUB_L1(M,X,5) STUB_L1(M,X,6) STUB_L1(M,X,7) STUB_L1(M,X,8) STUB_L1(M,X,9) \
+                      STUB_L1(M,X,a) STUB_L1(M,X,b) STUB_L1(M,X,c) STUB_L1(M,X,d) STUB_L1(M,X,e) STUB_L1(M,X,f)
+#define STUB_L3(M) STUB_L2(M,0) STUB_L2(M,1) STUB_L2(M,2) STUB_L2(M,3) STUB_L2(M,4) STUB_L2(M,5) \
+                   STUB_L2(M,6) STUB_L2(M,7) STUB_L2(M,8) STUB_L2(M,9) STUB_L2(M,a) STUB_L2(M,b) \
+                   STUB_L2(M,c) STUB_L2(M,d) STUB_L2(M,e) STUB_L2(M,f)
+STUB_L3(STUB_D)
+static recomp_func_t const s_stubs[STUB_COUNT] = { STUB_L3(STUB_P) };
+#endif
+
+static recomp_func_t tramp_for(uint32_t va)
+{
+    unsigned h = (va * 2654435761u) & (TRAMP_HASH - 1);
+    recomp_func_t fn = NULL;
+
+    pthread_mutex_lock(&s_tramp_lock);
+    for (;;) {
+        if (s_tramp_map[h].va == va && s_tramp_map[h].fn) {
+            fn = s_tramp_map[h].fn;
+            break;
+        }
+        if (!s_tramp_map[h].fn)
+            break;
+        h = (h + 1) & (TRAMP_HASH - 1);
+    }
+#if defined(__XSDK__)
+    if (!fn && s_tramp_count < STUB_COUNT) {
+        s_stub_va[s_tramp_count] = va;
+        fn = s_stubs[s_tramp_count];
+        s_tramp_map[h].va = va;
+        s_tramp_map[h].fn = fn;
+        s_tramp_count++;
+    }
+    if (!fn)
+        fprintf(stderr, "[interp] out of call stubs (%u) for guest 0x%08X\n", STUB_COUNT, va);
+#else
+    if (!fn && s_tramp_count < TRAMP_HASH * 3 / 4) {
+        if (s_tramp_cur + TRAMP_SIZE > s_tramp_end) {
+            void *m = mmap(NULL, TRAMP_CHUNK, PROT_READ | PROT_WRITE | PROT_EXEC,
+                           MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            if (m != MAP_FAILED) {
+                s_tramp_cur = (uint8_t *)m;
+                s_tramp_end = s_tramp_cur + TRAMP_CHUNK;
+            }
+        }
+        if (s_tramp_cur + TRAMP_SIZE <= s_tramp_end) {
+            uint8_t *p = s_tramp_cur;
+            uint64_t target = (uint64_t)(uintptr_t)interp_call;
+            s_tramp_cur += TRAMP_SIZE;
+            p[0] = 0xBF; memcpy(p + 1, &va, 4);              /* mov edi, va */
+            p[5] = 0xFF; p[6] = 0x25; memset(p + 7, 0, 4);    /* jmp [rip+0] */
+            memcpy(p + 11, &target, 8);
+            fn = (recomp_func_t)(void *)p;
+            s_tramp_map[h].va = va;
+            s_tramp_map[h].fn = fn;
+            s_tramp_count++;
+        }
+    }
+#endif
+    pthread_mutex_unlock(&s_tramp_lock);
+    return fn;
+}
+
+recomp_func_t recomp_lookup(uint32_t va)
+{
+    if (!va)
+        return NULL;
+    /* The kernel's synthetic thunk VAs: let recomp_lookup_kernel take them. */
+    if (va >= INTERP_KWIN_BASE && va < INTERP_KWIN_BASE + XBOX_KERNEL_THUNK_TABLE_SIZE * 4u)
+        return NULL;
+    return tramp_for(va);
+}
+
+recomp_func_t recomp_lookup_manual(uint32_t va)
+{
+    (void)va;
+    return NULL;
+}
+
+int recomp_dispatch_init(void) { return 1; }
+
+/* ── Setup ───────────────────────────────────────────────── */
+
+int native_ctx_is_guest(const void *ucontext)
+{
+    (void)ucontext;     /* guest code never runs on the host CPU */
+    return 0;
+}
+
+/* SuspendThread on another thread signals it and waits for the ack; the
+ * target parks at its next slice boundary or kernel call (INTERP_SLICE). */
+#if !defined(__XSDK__)
+static void suspend_signal(int sig, siginfo_t *si, void *ucv)
+{
+    (void)sig; (void)si; (void)ucv;
+    w32_SuspendAck();
+}
+#endif
+
+int native_cpu_init(void)
+{
+#if !defined(__XSDK__)
+    struct sigaction sa;
+#endif
+
+    s_stats = getenv("RECOMP_INTERP_STATS") && atoi(getenv("RECOMP_INTERP_STATS"));
+    s_trace = getenv("RECOMP_INTERP_TRACE") ? atoi(getenv("RECOMP_INTERP_TRACE")) : 0;
+    memset(&s_guest, 0, sizeof s_guest);
+    s_guest.mmio_read = g_mmio_rd;
+    s_guest.mmio_write = g_mmio_wr;
+    s_guest.mmio_owns = xbox_MmioOwns;
+
+#if !defined(__XSDK__)
+    /* A nudge for a thread blocked in a host call; xsdk has no signals, and
+     * there a suspended thread parks at its next slice or kernel call. */
+    memset(&sa, 0, sizeof sa);
+    sa.sa_sigaction = suspend_signal;
+    sa.sa_flags = SA_SIGINFO | SA_RESTART;
+    sigemptyset(&sa.sa_mask);
+    if (sigaction(SIGRTMIN + 3, &sa, NULL) == 0)
+        w32_SetSuspendSignal(SIGRTMIN + 3);
+#endif
+
+#if defined(__XSDK__)
+    jit_setup();
+#endif
+    self();
+    fprintf(stderr, "[interp] x86 interpreter CPU; kernel window 0x%08X-0x%08X\n",
+            INTERP_KWIN_BASE, INTERP_KWIN_BASE + INTERP_KWIN_SIZE);
+    return 1;
+}
+
+void native_run_entry(uint32_t entry_va)
+{
+    recomp_func_t fn = tramp_for(entry_va);
+    g_esp -= 4;
+    xbox_wr32(g_esp, 0);                         /* the dummy return address */
+    fn();
+}

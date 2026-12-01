@@ -1,0 +1,1002 @@
+/*
+ * native_cpu.c - native execution of 32-bit Xbox code in a 64-bit process.
+ * See native_cpu.h for the design.
+ *
+ * Built with -fno-stack-protector: the signal wrapper runs before the host
+ * fs base is back, and a canary read through fs: would land in the title's
+ * TIB.
+ */
+#define _GNU_SOURCE
+#include "native_cpu.h"
+
+#include <asm/ldt.h>
+#include <errno.h>
+#include <pthread.h>
+#include <signal.h>
+#include <stddef.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/prctl.h>
+#include <sys/time.h>
+#include <dlfcn.h>
+#include <time.h>
+#include <sys/syscall.h>
+#include <ucontext.h>
+#include <unistd.h>
+
+#include "kernel.h"
+#include "win32_compat.h"
+#include "xbox_memory_layout.h"
+
+typedef void (*recomp_func_t)(void);
+
+extern RECOMP_TLS uint32_t g_eax, g_ecx, g_edx, g_esp;
+extern RECOMP_TLS uint32_t g_ebx, g_esi, g_edi, g_ebp;
+extern recomp_func_t recomp_lookup_kernel(uint32_t xbox_va);
+
+#define G32(va) (*(volatile uint32_t *)(uintptr_t)(va))
+
+/* ── Per-thread state ────────────────────────────────────────
+ *
+ * The asm below addresses these fields by offset; the static asserts keep
+ * the two in step. The register block (16..76) is what a nested call saves
+ * and restores around itself. */
+typedef struct NativeThread {
+    uint64_t cur_rsp;       /*  0: host rsp of the innermost native_enter */
+    uint64_t host_fsbase;   /*  8: glibc's TLS */
+    uint64_t guest_fsbase;  /* 16: the title's TIB */
+    uint32_t eax, ecx, edx, ebx;   /* 24 28 32 36 */
+    uint32_t esp, ebp, esi, edi;   /* 40 44 48 52 */
+    uint32_t eip;           /* 56 */
+    uint32_t host_mxcsr;    /* 60 */
+    uint32_t guest_mxcsr;   /* 64 */
+    uint16_t host_fcw;      /* 68 */
+    uint16_t guest_fcw;     /* 70 */
+    uint32_t pad;           /* 72 */
+    /* C only from here */
+    int      depth;
+    void    *altstack;
+    pid_t    tid;           /* owner: a new thread inherits its creator's GS base */
+    uint32_t entry_esp[16]; /* guest esp at each nested native_call (level-1) */
+} NativeThread;
+
+_Static_assert(offsetof(NativeThread, guest_fsbase) == 16, "layout");
+_Static_assert(offsetof(NativeThread, eax) == 24, "layout");
+_Static_assert(offsetof(NativeThread, esp) == 40, "layout");
+_Static_assert(offsetof(NativeThread, eip) == 56, "layout");
+_Static_assert(offsetof(NativeThread, host_mxcsr) == 60, "layout");
+_Static_assert(offsetof(NativeThread, guest_mxcsr) == 64, "layout");
+_Static_assert(offsetof(NativeThread, host_fcw) == 68, "layout");
+_Static_assert(offsetof(NativeThread, guest_fcw) == 70, "layout");
+
+#define NT_REGS_OFF  16
+#define NT_REGS_LEN  (76 - 16)
+
+uint16_t g_native_fs_sel;   /* LDT entry 0: flat 4 GB data, base from wrfsbase */
+
+void native_enter(NativeThread *t);      /* asm */
+extern char native_kgate64[], native_exit64[];
+
+__asm__(
+    ".text\n"
+    /* native_enter(t): save the host, become the guest described by t. */
+    ".globl native_enter\n"
+    ".type native_enter,@function\n"
+    "native_enter:\n"
+    "  push %rbx\n push %rbp\n push %r12\n push %r13\n push %r14\n push %r15\n"
+    "  pushq 0(%rdi)\n"                  /* link to the outer level */
+    "  mov %rsp, 0(%rdi)\n"
+    "  rdfsbase %rax\n"
+    "  mov %rax, 8(%rdi)\n"
+    "  stmxcsr 60(%rdi)\n"
+    "  fnstcw 68(%rdi)\n"
+    "  mov %rdi, %r11\n"
+    "  jmp native_resume\n"
+
+    /* r11 = t: load the guest and far-return into 32-bit mode at t->eip. */
+    "native_resume:\n"
+    "  ldmxcsr 64(%r11)\n"
+    "  fldcw 70(%r11)\n"
+    "  mov $0x2b, %eax\n"
+    "  mov %eax, %ds\n"
+    "  mov %eax, %es\n"
+    "  movzwl g_native_fs_sel(%rip), %eax\n"
+    "  mov %eax, %fs\n"
+    "  mov 16(%r11), %rax\n"
+    "  wrfsbase %rax\n"
+    "  mov 40(%r11), %eax\n"            /* guest esp, zero-extended */
+    "  sub $16, %rax\n"
+    "  mov 56(%r11), %ecx\n"
+    "  mov %rcx, 0(%rax)\n"             /* lretq frame: rip, cs */
+    "  movq $0x23, 8(%rax)\n"
+    "  mov %rax, %rsp\n"
+    "  mov 24(%r11), %eax\n"
+    "  mov 28(%r11), %ecx\n"
+    "  mov 32(%r11), %edx\n"
+    "  mov 36(%r11), %ebx\n"
+    "  mov 44(%r11), %ebp\n"
+    "  mov 48(%r11), %esi\n"
+    "  mov 52(%r11), %edi\n"
+    "  cld\n"
+    "  lretq\n"
+
+    /* Save the guest's registers into t (r11) after a far call; the far
+     * frame (eip, cs: 8 bytes) is on top of the guest stack. */
+    ".macro SAVE_GUEST\n"
+    "  rdgsbase %r11\n"
+    "  mov %eax, 24(%r11)\n"
+    "  mov %ecx, 28(%r11)\n"
+    "  mov %edx, 32(%r11)\n"
+    "  mov %ebx, 36(%r11)\n"
+    "  mov %ebp, 44(%r11)\n"
+    "  mov %esi, 48(%r11)\n"
+    "  mov %edi, 52(%r11)\n"
+    "  lea 8(%rsp), %rax\n"
+    "  mov %eax, 40(%r11)\n"
+    "  rdfsbase %rax\n"
+    "  mov %rax, 16(%r11)\n"
+    "  stmxcsr 64(%r11)\n"
+    "  fnstcw 70(%r11)\n"
+    "  mov 8(%r11), %rax\n"
+    "  wrfsbase %rax\n"
+    "  ldmxcsr 60(%r11)\n"
+    "  fldcw 68(%r11)\n"
+    ".endm\n"
+
+    /* The guest routine returned (to the return stub, which far-called
+     * here): unwind to the native_enter that started it. */
+    ".globl native_exit64\n"
+    "native_exit64:\n"
+    "  SAVE_GUEST\n"
+    "  mov 0(%r11), %rsp\n"
+    "  popq 0(%r11)\n"
+    "  pop %r15\n pop %r14\n pop %r13\n pop %r12\n pop %rbp\n pop %rbx\n"
+    "  ret\n"
+
+    /* A kernel call: eax = slot. Run the bridge on the host stack below the
+     * innermost native_enter frame, then resume the guest. */
+    ".globl native_kgate64\n"
+    "native_kgate64:\n"
+    "  SAVE_GUEST\n"
+    "  mov 0(%r11), %rsp\n"
+    "  and $-16, %rsp\n"
+    "  mov %r11, %rdi\n"
+    "  call native_kernel_call\n"
+    "  rdgsbase %r11\n"
+    "  jmp native_resume\n"
+);
+
+/* clone() copies the GS base, so a host thread the runtime creates after
+ * this one entered the guest starts out pointing at its creator's state.
+ * Using it is a cross-thread mixup that is quiet until it is not: the new
+ * thread's native_enter stores its host fs base there, the creator's next
+ * kernel gate loads it, and the creator's bridge then writes the register
+ * globals into the other thread's TLS (Conker: the timer thread's g_esp
+ * became the main thread's esp, and its DSOUND timer DPC ran on the main
+ * thread's live frames). Only the owner's pointer counts. gettid() is a
+ * raw syscall, safe in the signal wrapper before the fs base is back. */
+static NativeThread *nt_get(void)
+{
+    uint64_t gs;
+    NativeThread *t;
+    __asm__ volatile("rdgsbase %0" : "=r"(gs));
+    t = (NativeThread *)(uintptr_t)gs;
+    if (t && t->tid != (pid_t)syscall(SYS_gettid))
+        return NULL;
+    return t;
+}
+
+/* ── Time stamp counter ─────────────────────────────────────
+ *
+ * A title's QueryPerformanceCounter is an inline `rdtsc`, and it divides by
+ * the console's clock, 733,333,333 Hz, compiled in. Run natively the guest
+ * read the host's counter -- 4.5 GHz here -- and its clock ran six times
+ * fast: frame timers and fixed-step game logic sped up with it. A thread
+ * that runs guest code has rdtsc fault (PR_SET_TSC is per thread), and the
+ * fault answers with a 733 MHz count on the host's monotonic clock. Host
+ * code on the same thread (the vDSO's clock_gettime, a driver) gets the
+ * real counter, read with the trap lifted for the one instruction.
+ * RECOMP_TSC=host leaves rdtsc alone. */
+#define XBOX_TSC_HZ 733333333ull
+
+static int tsc_mode(void)
+{
+    static int m = -1;
+    if (m < 0) {
+        const char *e = getenv("RECOMP_TSC");
+        m = !(e && !strcmp(e, "host"));
+    }
+    return m;
+}
+
+/* Armed on the way into guest code (native_call, a kernel call's return),
+ * lifted lazily: host code that reads the clock on a trapped thread traps
+ * once, lifts it, and runs the instruction again. Host code reads the clock
+ * far more often than titles do (Simpsons: 320,000 rdtsc a second from wait
+ * loops against 10,000 of its own) and a trap each cost two thirds of the
+ * frame rate; lifting it for every kernel call instead -- two prctl calls
+ * each, on a title that makes hundreds of thousands -- made its loading
+ * screens minutes long. */
+static __thread int s_tsc_trapped;
+
+/* The loader's own clock reads, on a thread with rdtsc trapped, go to the
+ * kernel directly: the vDSO's clock_gettime reads the TSC, and each of those
+ * trapped (16,000 a second from the kernel layer's waits on Simpsons).
+ * Defined in the executable, so the runtime linked into it binds here;
+ * libraries loaded later keep libc's and lift the trap on their first read. */
+int clock_gettime(clockid_t c, struct timespec *ts)
+{
+    static int (*real)(clockid_t, struct timespec *);
+    if (s_tsc_trapped)
+        return (int)syscall(SYS_clock_gettime, c, ts);
+    if (!real)
+        real = (int (*)(clockid_t, struct timespec *))dlsym(RTLD_NEXT, "clock_gettime");
+    return real(c, ts);
+}
+
+int gettimeofday(struct timeval *restrict tv, void *restrict tz)
+{
+    static int (*real)(struct timeval *, void *);
+    if (s_tsc_trapped)
+        return (int)syscall(SYS_gettimeofday, tv, tz);
+    if (!real)
+        real = (int (*)(struct timeval *, void *))dlsym(RTLD_NEXT, "gettimeofday");
+    return real(tv, tz);
+}
+
+static void tsc_trap(int on)
+{
+    if (!tsc_mode() || s_tsc_trapped == on)
+        return;
+    s_tsc_trapped = on;
+    syscall(SYS_prctl, PR_SET_TSC, on ? PR_TSC_SIGSEGV : PR_TSC_ENABLE, 0, 0, 0);
+}
+
+/* The console's counter: raw syscall, as the vDSO's would fault again. */
+static uint64_t tsc_guest(void)
+{
+    static uint64_t origin;
+    struct timespec ts;
+    uint64_t ns;
+    syscall(SYS_clock_gettime, CLOCK_MONOTONIC, &ts);
+    ns = (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+    if (!origin)
+        __atomic_compare_exchange_n(&origin, &(uint64_t){0}, ns, 0,
+                                    __ATOMIC_RELAXED, __ATOMIC_RELAXED);
+    ns -= origin;
+    return (uint64_t)(((unsigned __int128)ns * XBOX_TSC_HZ) / 1000000000ull);
+}
+
+/* The XDK's QueryPerformanceCounter, the one rdtsc a title calls in a loop
+ * (Simpsons: 99.9% of its traps, 30,000 a second through a load, which is
+ * where its loading screens went black for minutes):
+ *
+ *     mov ecx, [esp+4] ; rdtsc ; mov [ecx], eax ; mov [ecx+4], edx
+ *     xor eax, eax ; inc eax ; ret 4
+ *
+ * Found by its bytes the first time its rdtsc traps, it is sent to a gate
+ * instead (NATIVE_QPC_SLOT, answered in native_kernel_call): a kernel call
+ * is a far call, a trap a signal. The rdtsc becomes a short jump -- a
+ * two-byte store, so a thread fetching it sees one or the other -- to a
+ * near jump to the gate, written first into the alignment padding (int3
+ * bytes after a ret) within reach. No padding near: it keeps trapping. */
+#define NATIVE_QPC_SLOT  0xFFFF0001u
+#define NATIVE_QPC_STUB  (NATIVE_GATE_VA + 0x80u)
+
+static const uint8_t k_qpc[] = { 0x8B, 0x4C, 0x24, 0x04, 0x0F, 0x31, 0x89, 0x01, 0x89, 0x51,
+                                 0x04, 0x33, 0xC0, 0x40, 0xC2, 0x04, 0x00 };
+
+/* No padding in reach (Crash Nitro Kart packs its functions): the jump to
+ * the gate goes over the function's own first five bytes, the mov and the
+ * rdtsc's first byte. In order, so no thread ever decodes half a jump: a
+ * two-byte self-loop over the head first (a thread arriving there waits),
+ * then bytes 2-4, then the jump's first two bytes over the loop. A thread
+ * that had run the mov but not the rdtsc wakes on the jump's last byte;
+ * qpc_resume_patched finishes its rdtsc. */
+static uint32_t s_qpc_heads[16];
+static int s_qpc_nheads;
+
+static void qpc_patch_head(uint32_t a)
+{
+    uint8_t *f = (uint8_t *)(uintptr_t)(a - 4);
+    int32_t rel = (int32_t)(NATIVE_QPC_STUB - (a - 4 + 5));
+    uint8_t b[5];
+    uintptr_t pg = (uintptr_t)f & ~(uintptr_t)4095;
+
+    if (s_qpc_nheads == (int)(sizeof s_qpc_heads / sizeof s_qpc_heads[0]))
+        return;
+    b[0] = 0xE9;
+    memcpy(b + 1, &rel, 4);
+    s_qpc_heads[s_qpc_nheads] = a;
+    __atomic_store_n(&s_qpc_nheads, s_qpc_nheads + 1, __ATOMIC_RELEASE);
+    syscall(SYS_mprotect, pg, 8192, PROT_READ | PROT_WRITE | PROT_EXEC);
+    __atomic_store_n((uint16_t *)f, (uint16_t)0xFEEB, __ATOMIC_RELEASE);   /* jmp $ */
+    f[2] = b[2]; f[3] = b[3]; f[4] = b[4];
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    __atomic_store_n((uint16_t *)f, (uint16_t)(b[0] | b[1] << 8), __ATOMIC_RELEASE);
+    {
+        char m[112];
+        int n = snprintf(m, sizeof m, "[native] QueryPerformanceCounter at 0x%08X sent to the gate (head)\n", a - 4);
+        if (n > 0) syscall(SYS_write, 2, m, (size_t)n);
+    }
+}
+
+/* A fault at a patched head's rdtsc address: a thread that had run the mov
+ * before the patch. Answer its rdtsc and step past it. */
+static int qpc_resume_patched(ucontext_t *uc)
+{
+    greg_t *g = uc->uc_mcontext.gregs;
+    uint32_t rip = (uint32_t)g[REG_RIP];
+    int k, n = __atomic_load_n(&s_qpc_nheads, __ATOMIC_ACQUIRE);
+    for (k = 0; k < n; k++) {
+        if (s_qpc_heads[k] == rip) {
+            uint64_t v = tsc_guest();
+            g[REG_RAX] = (greg_t)(uint32_t)v;
+            g[REG_RDX] = (greg_t)(uint32_t)(v >> 32);
+            g[REG_RIP] += 2;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static void qpc_patch(uint32_t a)
+{
+    static uint32_t seen[64];
+    static int nseen;
+    uint8_t *ip = (uint8_t *)(uintptr_t)a;
+    int32_t d;
+    int k;
+
+    for (k = 0; k < nseen; k++)
+        if (seen[k] == a)
+            return;
+    if (nseen < 64)
+        seen[nseen++] = a;
+    if (memcmp(ip - 4, k_qpc, sizeof k_qpc))
+        return;
+    /* Five int3 bytes after a ret (C3, or C2 imm16), within a short jump. */
+    for (d = -120; d <= 120; d++) {
+        uint8_t *q = ip + 2 + d;
+        int n;
+        if (q >= ip - 4 && q < ip + (int)sizeof k_qpc)
+            continue;
+        for (n = 0; n < 5 && q[n] == 0xCC; n++) ;
+        if (n < 5)
+            continue;
+        if (!(q[-1] == 0xC3 || q[-1] == 0xCC || q[-3] == 0xC2))
+            continue;
+        {
+            uintptr_t pg = ((uintptr_t)(q < ip ? q : ip)) & ~(uintptr_t)4095;
+            int32_t rel = (int32_t)(NATIVE_QPC_STUB - ((uint32_t)(uintptr_t)q + 5));
+            uint16_t jmp = (uint16_t)(0xEB | (uint16_t)((uint8_t)(int8_t)(q - (ip + 2))) << 8);
+            syscall(SYS_mprotect, pg, 8192, PROT_READ | PROT_WRITE | PROT_EXEC);
+            q[0] = 0xE9;
+            memcpy(q + 1, &rel, 4);
+            __atomic_store_n((uint16_t *)ip, jmp, __ATOMIC_RELEASE);
+        }
+        {
+            char b[96];
+            int m = snprintf(b, sizeof b, "[native] QueryPerformanceCounter at 0x%08X sent to the gate\n", a - 4);
+            if (m > 0) syscall(SYS_write, 2, b, (size_t)m);
+        }
+        return;
+    }
+    qpc_patch_head(a);
+}
+
+/* rdtsc (0F 31) or rdtscp (0F 01 F9) at the fault: 1 if emulated. */
+static int emulate_tsc(ucontext_t *uc, int in_guest)
+{
+    greg_t *g = uc->uc_mcontext.gregs;
+    const uint8_t *ip = in_guest ? (const uint8_t *)(uintptr_t)(uint32_t)g[REG_RIP]
+                                 : (const uint8_t *)(uintptr_t)g[REG_RIP];
+    int len, p = ip[1] == 0x01;
+    uint64_t v;
+    uint32_t aux = 0;
+
+    if ((uintptr_t)ip < 0x10000u || ip[0] != 0x0F)
+        return 0;
+    if (ip[1] == 0x31)
+        len = 2;
+    else if (ip[1] == 0x01 && ip[2] == 0xF9)
+        len = 3;
+    else
+        return 0;
+    if (in_guest) {
+        v = tsc_guest();
+        if (len == 2)
+            qpc_patch((uint32_t)g[REG_RIP]);
+    } else {
+        /* Host code: lift the trap and run the instruction again, natively.
+         * The way back into the guest arms it again. Unconditionally: a
+         * thread a trapped one created inherits the trap (clone copies it)
+         * with its own flag still clear, and a no-op here re-ran the
+         * rdtsc into the same fault for ever. */
+        s_tsc_trapped = 0;
+        syscall(SYS_prctl, PR_SET_TSC, PR_TSC_ENABLE, 0, 0, 0);
+        return 1;
+    }
+    g[REG_RAX] = (greg_t)(uint32_t)v;
+    g[REG_RDX] = (greg_t)(uint32_t)(v >> 32);
+    if (p)
+        g[REG_RCX] = (greg_t)aux;
+    g[REG_RIP] += len;
+    return 1;
+}
+
+/* This host thread's state, made on first use. */
+static NativeThread *nt_self(void)
+{
+    NativeThread *t = nt_get();
+    if (t)
+        return t;
+    t = (NativeThread *)calloc(1, sizeof *t);
+    if (!t) {
+        fprintf(stderr, "[native] out of memory for thread state\n");
+        abort();
+    }
+    t->tid = (pid_t)syscall(SYS_gettid);
+    t->guest_mxcsr = 0x1F80;          /* power-on: all exceptions masked */
+    t->guest_fcw = 0x027F;            /* XDK CRT: 53-bit precision, masked */
+    /* Signals taken in guest code must not land on the title's stack: a
+     * signal frame with AVX state is several KB and Xbox stacks are small. */
+    {
+        size_t sz = 256 * 1024;
+        stack_t ss;
+        t->altstack = malloc(sz);
+        ss.ss_sp = t->altstack;
+        ss.ss_size = sz;
+        ss.ss_flags = 0;
+        if (t->altstack)
+            sigaltstack(&ss, NULL);
+    }
+    __asm__ volatile("wrgsbase %0" :: "r"((uint64_t)(uintptr_t)t));
+    {
+        /* A trapped creator's trap came along with the clone. */
+        int st = 0;
+        if (syscall(SYS_prctl, PR_GET_TSC, &st, 0, 0, 0) == 0)
+            s_tsc_trapped = st == PR_TSC_SIGSEGV;
+    }
+    return t;
+}
+
+/* The TIB this thread's guest code sees through fs:. The bridge keeps it in
+ * g_fs_base; a host thread the bridge did not give one still holds the TLS
+ * initialiser (0x4000), which natively means the main TIB. */
+static uint32_t guest_tib(void)
+{
+    return g_fs_base == XBOX_TIB_MAIN ? g_xbox_tib_main : g_fs_base;
+}
+
+/* ── Guest calls (recomp ABI in, native out) ───────────────── */
+
+/* The caller pushed the arguments and a dummy return address at g_esp and
+ * set the register globals; on return g_esp is what the routine's own ret
+ * left, exactly as for a recompiled function. */
+static void native_call(uint32_t va)
+{
+    NativeThread *t = nt_self();
+    uint8_t outer[NT_REGS_LEN];
+
+    memcpy(outer, (uint8_t *)t + NT_REGS_OFF, NT_REGS_LEN);
+    G32(g_esp) = NATIVE_RETURN_VA;
+    t->eax = g_eax; t->ecx = g_ecx; t->edx = g_edx; t->ebx = g_ebx;
+    t->esi = g_esi; t->edi = g_edi; t->ebp = g_ebp;
+    t->esp = g_esp;
+    t->eip = va;
+    t->guest_fsbase = guest_tib();
+    if (t->depth < 16)
+        t->entry_esp[t->depth] = g_esp;
+    t->depth++;
+    tsc_trap(1);
+    native_enter(t);
+    t->depth--;
+    g_eax = t->eax; g_ecx = t->ecx; g_edx = t->edx; g_ebx = t->ebx;
+    g_esi = t->esi; g_edi = t->edi; g_ebp = t->ebp;
+    g_esp = t->esp;
+    {
+        uint32_t mx = t->guest_mxcsr; uint16_t cw = t->guest_fcw;
+        memcpy((uint8_t *)t + NT_REGS_OFF, outer, NT_REGS_LEN);
+        /* FPU modes are thread state, not call state: keep what the
+         * routine set (a D3D init sets rounding/precision for good). */
+        t->guest_mxcsr = mx; t->guest_fcw = cw;
+    }
+}
+
+/* Called from native_kgate64 on the host stack, host fs restored. */
+void native_kernel_call(NativeThread *t);
+void native_kernel_call(NativeThread *t)
+{
+    uint8_t saved[NT_REGS_LEN];
+    uint32_t slot = t->eax;
+    uint32_t ret = G32(t->esp);
+    recomp_func_t fn;
+
+    if (slot == NATIVE_QPC_SLOT) {          /* QueryPerformanceCounter(LARGE_INTEGER *) */
+        uint64_t v = tsc_guest();
+        uint32_t out = G32(t->esp + 4);
+        G32(out) = (uint32_t)v;
+        G32(out + 4) = (uint32_t)(v >> 32);
+        t->eax = 1;
+        t->esp += 8;
+        t->eip = ret;
+        return;
+    }
+
+    memcpy(saved, (uint8_t *)t + NT_REGS_OFF, NT_REGS_LEN);
+    g_esp = t->esp;
+    g_ecx = t->ecx; g_edx = t->edx; g_ebx = t->ebx;
+    g_esi = t->esi; g_edi = t->edi; g_ebp = t->ebp;
+    g_eax = 0;
+    fn = recomp_lookup_kernel(0xFE000000u + slot * 4u);
+    if (fn) {
+        fn();
+    } else {
+        fprintf(stderr, "[native] kernel stub for bad slot %u\n", slot);
+        g_esp += 4;
+    }
+    /* A suspend that arrived while this thread was in host code lands here,
+     * on its way back to the title (see suspend_signal). */
+    if (t->depth == 1 && w32_SuspendPending() && xbox_IrqlIsPassive())
+        w32_SuspendPark();
+    tsc_trap(1);
+    memcpy((uint8_t *)t + NT_REGS_OFF, saved, NT_REGS_LEN);
+    t->eax = g_eax;
+    t->edx = g_edx;
+    t->ecx = g_ecx;
+    t->esp = g_esp;       /* past the return address and stdcall args */
+    t->eip = ret;
+
+    /* A nested guest call that never returned. An exception handler the
+     * kernel called (RtlRaiseException's dispatch) may finish by jumping
+     * into the frame that catches -- a C++ catch does exactly that -- and
+     * the guest goes on from there, above the stack the nested call started
+     * on. Its native_enter frame, and the host frames of the kernel call
+     * that made it, are dead: drop them, so the next kernel call runs below
+     * the level the guest is really at and a later return lands there. */
+    while (t->depth > 1 && t->depth <= 16) {
+        uint32_t e = t->entry_esp[t->depth - 1];
+        if (!(t->esp > e && t->esp - e < 0x100000u))
+            break;
+        t->cur_rsp = *(uint64_t *)(uintptr_t)t->cur_rsp;
+        t->depth--;
+    }
+}
+
+/* ── Trampolines: recomp_func_t for a guest address ──────────
+ *
+ *   mov edi, va ; jmp [rip+0] ; .quad native_call
+ *
+ * One per distinct address, kept forever (a title names a few thousand). */
+#define TRAMP_SIZE   32
+#define TRAMP_CHUNK  (1u << 20)
+#define TRAMP_HASH   (1u << 16)
+
+static pthread_mutex_t s_tramp_lock = PTHREAD_MUTEX_INITIALIZER;
+static uint8_t *s_tramp_cur, *s_tramp_end;
+static struct { uint32_t va; recomp_func_t fn; } s_tramp_map[TRAMP_HASH];
+static unsigned s_tramp_count;
+
+static recomp_func_t tramp_for(uint32_t va)
+{
+    unsigned h = (va * 2654435761u) & (TRAMP_HASH - 1);
+    recomp_func_t fn = NULL;
+
+    pthread_mutex_lock(&s_tramp_lock);
+    for (;;) {
+        if (s_tramp_map[h].va == va && s_tramp_map[h].fn) {
+            fn = s_tramp_map[h].fn;
+            break;
+        }
+        if (!s_tramp_map[h].fn)
+            break;
+        h = (h + 1) & (TRAMP_HASH - 1);
+    }
+    if (!fn && s_tramp_count < TRAMP_HASH * 3 / 4) {
+        if (s_tramp_cur + TRAMP_SIZE > s_tramp_end) {
+            void *m = mmap(NULL, TRAMP_CHUNK, PROT_READ | PROT_WRITE | PROT_EXEC,
+                           MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            if (m != MAP_FAILED) {
+                s_tramp_cur = (uint8_t *)m;
+                s_tramp_end = s_tramp_cur + TRAMP_CHUNK;
+            }
+        }
+        if (s_tramp_cur + TRAMP_SIZE <= s_tramp_end) {
+            uint8_t *p = s_tramp_cur;
+            uint64_t target = (uint64_t)(uintptr_t)native_call;
+            s_tramp_cur += TRAMP_SIZE;
+            p[0] = 0xBF; memcpy(p + 1, &va, 4);              /* mov edi, va */
+            p[5] = 0xFF; p[6] = 0x25; memset(p + 7, 0, 4);    /* jmp [rip+0] */
+            memcpy(p + 11, &target, 8);
+            fn = (recomp_func_t)(void *)p;
+            s_tramp_map[h].va = va;
+            s_tramp_map[h].fn = fn;
+            s_tramp_count++;
+        }
+    }
+    pthread_mutex_unlock(&s_tramp_lock);
+    return fn;
+}
+
+/* The two lookups the runtime asks a game target for. */
+recomp_func_t recomp_lookup(uint32_t va)
+{
+    uint32_t stub_end = NATIVE_STUB_VA + XBOX_KERNEL_THUNK_TABLE_SIZE * NATIVE_STUB_STRIDE;
+
+    if (!va)
+        return NULL;
+    /* The kernel's synthetic thunk VAs: let recomp_lookup_kernel take them. */
+    if (va >= 0xFE000000u && va < 0xFE000000u + XBOX_KERNEL_THUNK_TABLE_SIZE * 4u)
+        return NULL;
+    /* Our own stubs, handed out through the thunk table (an export used as
+     * a callback): straight to the bridge, no round trip through 32-bit. */
+    if (va >= NATIVE_STUB_VA && va < stub_end)
+        return recomp_lookup_kernel(0xFE000000u
+                                    + (va - NATIVE_STUB_VA) / NATIVE_STUB_STRIDE * 4u);
+    return tramp_for(va);
+}
+
+recomp_func_t recomp_lookup_manual(uint32_t va)
+{
+    (void)va;
+    return NULL;
+}
+
+/* The recompiled targets build a flat table here; nothing to do natively. */
+int recomp_dispatch_init(void) { return 1; }
+
+/* ── Signals ─────────────────────────────────────────────────
+ *
+ * A signal that interrupts guest code arrives in 64-bit mode with the
+ * title's TIB as the fs base, and glibc (errno, stdio, the stack canary)
+ * reads its TLS through fs. Every handler the process registers goes through
+ * native_sig_entry, which puts the host base back first and restores the
+ * guest's on the way out. Linked with -Wl,--wrap=sigaction. */
+typedef void (*sa3_t)(int, siginfo_t *, void *);
+static struct sigaction s_user_act[65];
+
+int native_ctx_is_guest(const void *ucv)
+{
+    const ucontext_t *uc = (const ucontext_t *)ucv;
+    return (uc->uc_mcontext.gregs[REG_CSGSFS] & 0xFFFF) == NATIVE_CS32;
+}
+
+extern uint32_t xbox_VblankCount(void);
+
+/* A byte read from an MCPX I/O port. Everything reads 0 except what a title
+ * is known to act on.
+ *
+ * 0x80C0 is the ACPI/GPIO block's input register; bit 5 carries the video
+ * encoder's field signal. XDK D3D's vblank handler reads it to set the
+ * current field, and D3DDevice_GetDisplayFieldStatus reports it. Held at 0
+ * the field read "odd" for ever, and a movie player that starts its clock on
+ * an even field (Black's XMV intro) never started. On an interlaced
+ * display the field flips every vblank, so it follows the vblank count. */
+static uint8_t io_in8(uint32_t port)
+{
+    if (port == 0x80C0)
+        return (uint8_t)((xbox_VblankCount() & 1u) << 5);
+    return 0;
+}
+
+/* Instructions a title runs that are privileged on a PC: XDK code at ring 0
+ * on the console. #GP in compatibility mode; skipped or given a neutral
+ * answer. Returns 1 if handled. */
+static int emulate_privileged(ucontext_t *uc)
+{
+    greg_t *g = uc->uc_mcontext.gregs;
+    const uint8_t *ip = (const uint8_t *)(uintptr_t)(uint32_t)g[REG_RIP];
+    int len = 0;
+
+    /* A guest that jumped through a NULL pointer faults here too (si_addr is
+     * 0 for both); there is no instruction to look at, and reading one would
+     * turn the title's crash into a fault inside this handler. */
+    if ((uint32_t)g[REG_RIP] < 0x10000u)
+        return 0;
+    switch (ip[0]) {
+    case 0xCD:
+        /* int 2Dh: the NT debug service (DbgPrint, DbgPrompt, symbol
+         * loads), always followed by int3. With no debugger attached the
+         * kernel returns STATUS_SUCCESS and resumes past the int3. eax is
+         * the service: 1 print (ecx = text, edx = length), 2 prompt (no
+         * input: 0 characters). */
+        if (ip[1] != 0x2D)
+            break;
+        if ((uint32_t)g[REG_RAX] == 1 && (uint32_t)g[REG_RCX] >= 0x10000u) {
+            const char *s = (const char *)(uintptr_t)(uint32_t)g[REG_RCX];
+            uint32_t n = (uint32_t)g[REG_RDX] & 0xFFFF, i;
+            /* The Xbox kernel passes ecx = a STRING (USHORT Length,
+             * USHORT MaximumLength, PCHAR Buffer), not the text itself:
+             * read as text it printed the header and whatever followed.
+             * Take it as a STRING when it looks like one. */
+            {
+                const uint16_t *hdr = (const uint16_t *)s;
+                uint32_t buf = *(const uint32_t *)(s + 4);
+                if (hdr[0] && hdr[0] <= hdr[1] && buf >= 0x10000u && buf < 0xF0000000u) {
+                    s = (const char *)(uintptr_t)buf;
+                    n = hdr[0];
+                }
+            }
+            char line[512];
+            if (n >= sizeof line) n = sizeof line - 1;
+            for (i = 0; i < n; i++) line[i] = (s[i] == '\n' || s[i] == '\r' || (unsigned char)s[i] >= 0x20) ? s[i] : '.';
+            while (i && (line[i - 1] == '\n' || line[i - 1] == '\r')) i--;
+            line[i] = 0;
+            fprintf(stderr, "[DbgPrint] %s\n", line);
+        }
+        g[REG_RAX] = 0;
+        g[REG_RIP] += ip[2] == 0xCC ? 3 : 2;
+        return 1;
+    case 0xFA: case 0xFB: len = 1; break;             /* cli / sti */
+    case 0xF4: len = 1; sched_yield(); break;          /* hlt */
+    case 0xE4: case 0xEC: {                            /* in al */
+        uint32_t port = ip[0] == 0xE4 ? ip[1] : (uint32_t)(g[REG_RDX] & 0xFFFF);
+        g[REG_RAX] = (g[REG_RAX] & ~0xFFll) | io_in8(port);
+        len = ip[0] == 0xE4 ? 2 : 1;
+        break;
+    }
+    case 0xE5: case 0xED:                              /* in eax */
+        g[REG_RAX] = 0; len = ip[0] == 0xE5 ? 2 : 1; break;
+    case 0xE6: case 0xE7: len = 2; break;              /* out imm8 */
+    case 0xEE: case 0xEF: len = 1; break;              /* out dx */
+    case 0x0F:
+        if (ip[1] == 0x09 || ip[1] == 0x08 || ip[1] == 0x30) len = 2;   /* wbinvd invd wrmsr */
+        else if (ip[1] == 0x32) { g[REG_RAX] = 0; g[REG_RDX] = 0; len = 2; }  /* rdmsr */
+        else if (ip[1] == 0x01 && (ip[2] & 0x38) == 0x38) len = 3;       /* invlpg [reg] */
+        break;
+    default:
+        break;
+    }
+    if (!len)
+        return 0;
+    {
+        static int shown;
+        if (shown++ < 8)
+            fprintf(stderr, "[native] emulated privileged %02X %02X at 0x%08X\n",
+                    ip[0], ip[1], (uint32_t)g[REG_RIP]);
+    }
+    g[REG_RIP] += len;
+    return 1;
+}
+
+extern int xbox_Nv2aGuardFault(void *ucv, uintptr_t addr);
+
+static void native_sig_entry(int sig, siginfo_t *si, void *ucv)
+{
+    NativeThread *t = nt_get();
+    uint64_t fsb, host = 0;
+    int swapped = 0, in_guest;
+    uint32_t saved_esp = 0;
+
+    __asm__ volatile("rdfsbase %0" : "=r"(fsb));
+    if (t && t->host_fsbase && fsb != t->host_fsbase) {
+        host = t->host_fsbase;
+        __asm__ volatile("wrfsbase %0" :: "r"(host));
+        swapped = 1;
+    }
+
+    /* g_esp is the guest esp only during a kernel call; between calls it is
+     * whatever the last one left, above the frames the title has pushed
+     * since. A handler that interrupted guest code can still run guest code:
+     * an emulated MMIO write releases the dispatch gate, whose release point
+     * drains DPCs onto g_esp. Point it below the interrupted esp for the
+     * handler, so those frames land in free stack instead of over live ones
+     * (Conker: DirectSound's timer DPC overwrote a std::string). The margin
+     * covers a push the MMIO emulation completes. */
+    in_guest = native_ctx_is_guest(ucv);
+    if (in_guest) {
+        saved_esp = g_esp;
+        g_esp = ((uint32_t)((ucontext_t *)ucv)->uc_mcontext.gregs[REG_RSP] - 128) & ~0xFu;
+    }
+
+    if ((sig == SIGSEGV || sig == SIGILL) && in_guest
+            && qpc_resume_patched((ucontext_t *)ucv)) {
+        /* mid-QPC when its head was patched */
+    } else if (sig == SIGSEGV && si->si_addr == NULL && tsc_mode()
+            && emulate_tsc((ucontext_t *)ucv, in_guest)) {
+        /* rdtsc on a trapped thread */
+    } else {
+    /* Anything else runs with rdtsc allowed: the handlers below can read the
+     * clock (the vDSO's rdtsc), and a fault inside a SIGSEGV handler, with
+     * SIGSEGV blocked, would kill the process. */
+    int tsc_lift = s_tsc_trapped;
+    if (tsc_lift)
+        tsc_trap(0);
+    if ((sig == SIGSEGV || sig == SIGILL) && in_guest
+            && si->si_addr == NULL && emulate_privileged((ucontext_t *)ucv)) {
+        /* handled */
+    } else if (sig == SIGSEGV && in_guest
+            && xbox_Nv2aGuardFault(ucv, (uintptr_t)si->si_addr)) {
+        /* a register on the guarded PGRAPH page (write-1-to-clear INTR) */
+    } else {
+        struct sigaction *ua = &s_user_act[sig];
+        if (ua->sa_flags & SA_SIGINFO) {
+            if (ua->sa_sigaction)
+                ua->sa_sigaction(sig, si, ucv);
+        } else if (ua->sa_handler == SIG_DFL) {
+            signal(sig, SIG_DFL);           /* return re-raises and dies */
+        } else if (ua->sa_handler != SIG_IGN && ua->sa_handler) {
+            ua->sa_handler(sig);
+        }
+    }
+    if (tsc_lift)
+        tsc_trap(1);
+    }
+
+    if (in_guest)
+        g_esp = saved_esp;
+    if (swapped)
+        __asm__ volatile("wrfsbase %0" :: "r"(fsb));
+}
+
+int __real_sigaction(int, const struct sigaction *, struct sigaction *);
+int __wrap_sigaction(int sig, const struct sigaction *act, struct sigaction *old);
+int __wrap_sigaction(int sig, const struct sigaction *act, struct sigaction *old)
+{
+    struct sigaction prev_user;
+    int r;
+
+    if (sig <= 0 || sig > 64)
+        return __real_sigaction(sig, act, old);
+    prev_user = s_user_act[sig];
+    if (act && (act->sa_flags & SA_SIGINFO
+                ? act->sa_sigaction != NULL
+                : (act->sa_handler != SIG_DFL && act->sa_handler != SIG_IGN))) {
+        struct sigaction w = *act;
+        s_user_act[sig] = *act;
+        w.sa_sigaction = native_sig_entry;
+        w.sa_flags = (act->sa_flags | SA_SIGINFO | SA_ONSTACK) & ~SA_RESETHAND;
+        r = __real_sigaction(sig, &w, old);
+    } else {
+        if (act)
+            memset(&s_user_act[sig], 0, sizeof s_user_act[sig]);
+        r = __real_sigaction(sig, act, old);
+    }
+    if (r == 0 && old && old->sa_sigaction == native_sig_entry)
+        *old = prev_user;
+    return r;
+}
+
+/* ── Setup ─────────────────────────────────────────────────── */
+
+static int make_fs_selector(void)
+{
+    struct user_desc d;
+    memset(&d, 0, sizeof d);
+    d.entry_number = 0;
+    d.base_addr = 0;
+    d.limit = 0xFFFFF;
+    d.seg_32bit = 1;
+    d.limit_in_pages = 1;
+    d.useable = 1;
+    if (syscall(SYS_modify_ldt, 1, &d, sizeof d) != 0) {
+        fprintf(stderr, "[native] modify_ldt failed: %s\n", strerror(errno));
+        return 0;
+    }
+    g_native_fs_sel = (0 << 3) | 4 | 3;   /* LDT index 0, RPL 3 */
+    return 1;
+}
+
+static void put_far64_tramp(uint8_t *p, void *target)
+{
+    uint64_t a = (uint64_t)(uintptr_t)target;
+    p[0] = 0x49; p[1] = 0xBB; memcpy(p + 2, &a, 8);   /* movabs r11, target */
+    p[10] = 0x41; p[11] = 0xFF; p[12] = 0xE3;          /* jmp r11 */
+}
+
+/* ── Thread suspension ──────────────────────────────────────
+ *
+ * SuspendThread on another thread signals it (win32_compat.c). The Xbox
+ * kernel suspends through an APC, which runs only at PASSIVE_LEVEL and never
+ * in the middle of kernel code, so the thread parks here only if the signal
+ * interrupted the title's own code at the top level (not a DPC or callback
+ * the host is running, not at raised IRQL). Otherwise it acknowledges, and
+ * native_kernel_call parks it on its way back to the title. */
+static void suspend_signal(int sig, siginfo_t *si, void *ucv)
+{
+    NativeThread *t = nt_get();
+    (void)sig; (void)si;
+    if (w32_SuspendPending() && t && t->depth == 1
+            && native_ctx_is_guest(ucv) && xbox_IrqlIsPassive())
+        w32_SuspendPark();
+    else
+        w32_SuspendAck();
+}
+
+static void suspend_init(void)
+{
+    const char *e = getenv("RECOMP_SUSPEND");
+    struct sigaction sa;
+    if (e && !strcmp(e, "count")) {        /* the old counting-only SuspendThread */
+        fprintf(stderr, "[native] SuspendThread of another thread only counts (RECOMP_SUSPEND=count)\n");
+        return;
+    }
+    memset(&sa, 0, sizeof sa);
+    sa.sa_sigaction = suspend_signal;
+    sa.sa_flags = SA_SIGINFO | SA_RESTART;
+    sigemptyset(&sa.sa_mask);
+    if (sigaction(SIGRTMIN + 3, &sa, NULL) == 0)
+        w32_SetSuspendSignal(SIGRTMIN + 3);
+}
+
+int native_cpu_init(void)
+{
+    uint8_t *g;
+    uint32_t base = 0, count = 0, i, patched = 0;
+
+    if (!make_fs_selector())
+        return 0;
+
+    /* Inside the layout's own reservation of the guest window, so MAP_FIXED
+     * replaces only what is ours. */
+    g = (uint8_t *)mmap((void *)(uintptr_t)NATIVE_GATE_VA, NATIVE_GATE_SIZE,
+                        PROT_READ | PROT_WRITE | PROT_EXEC,
+                        MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+    if (g != (uint8_t *)(uintptr_t)NATIVE_GATE_VA) {
+        fprintf(stderr, "[native] gate page at 0x%08X failed: %s\n",
+                NATIVE_GATE_VA, strerror(errno));
+        return 0;
+    }
+    memset(g, 0xCC, NATIVE_GATE_SIZE);
+    /* +0x00 / +0x20: 64-bit hops to the gates (a 32-bit far pointer cannot
+     * name host code above 4 GB). +0x40 / +0x48: the far pointers. */
+    put_far64_tramp(g + 0x00, native_kgate64);
+    put_far64_tramp(g + 0x20, native_exit64);
+    {
+        uint32_t off = NATIVE_GATE_VA + 0x00; uint16_t cs = NATIVE_CS64;
+        memcpy(g + 0x40, &off, 4); memcpy(g + 0x44, &cs, 2);
+        off = NATIVE_GATE_VA + 0x20;
+        memcpy(g + 0x48, &off, 4); memcpy(g + 0x4C, &cs, 2);
+    }
+    /* +0x60: where every guest routine the host called returns to. */
+    {
+        uint32_t fp = NATIVE_GATE_VA + 0x48;
+        uint8_t *p = g + (NATIVE_RETURN_VA - NATIVE_GATE_VA);
+        p[0] = 0xFF; p[1] = 0x1D; memcpy(p + 2, &fp, 4);   /* lcall [exit far] */
+    }
+    {
+        uint8_t *p = g + (NATIVE_QPC_STUB - NATIVE_GATE_VA);
+        uint32_t fp = NATIVE_GATE_VA + 0x40, slot = NATIVE_QPC_SLOT;
+        p[0] = 0xB8; memcpy(p + 1, &slot, 4);
+        p[5] = 0xFF; p[6] = 0x1D; memcpy(p + 7, &fp, 4);
+    }
+    /* Kernel stubs: mov eax, slot ; lcall [kgate far]. The bridge pops the
+     * return address and the stdcall arguments, and the gate resumes the
+     * caller directly, so nothing after the lcall ever runs. */
+    for (i = 0; i < XBOX_KERNEL_THUNK_TABLE_SIZE; i++) {
+        uint8_t *p = g + (NATIVE_STUB_VA - NATIVE_GATE_VA) + i * NATIVE_STUB_STRIDE;
+        uint32_t fp = NATIVE_GATE_VA + 0x40;
+        p[0] = 0xB8; memcpy(p + 1, &i, 4);
+        p[5] = 0xFF; p[6] = 0x1D; memcpy(p + 7, &fp, 4);
+    }
+
+    /* Point the title's import thunks at the stubs. The bridge filled them
+     * with its synthetic VAs (0xFE000000 + slot * 4); data exports it left
+     * pointing at the data. */
+    xbox_kernel_get_thunk_address(&base, &count);
+    for (i = 0; base && i < count && i < XBOX_KERNEL_THUNK_TABLE_SIZE; i++) {
+        uint32_t v = G32(base + i * 4);
+        if (v == 0xFE000000u + i * 4) {
+            G32(base + i * 4) = NATIVE_STUB_VA + i * NATIVE_STUB_STRIDE;
+            patched++;
+        } else if (!v) {
+            break;                          /* end of the import list */
+        }
+    }
+    fprintf(stderr, "[native] gate page at 0x%08X; %u kernel imports routed"
+            " (thunk table 0x%08X)\n", NATIVE_GATE_VA, patched, base);
+    suspend_init();
+    nt_self();
+    return 1;
+}
+
+void native_run_entry(uint32_t entry_va)
+{
+    recomp_func_t fn = tramp_for(entry_va);
+    g_esp -= 4;
+    G32(g_esp) = 0;                         /* the dummy return address */
+    fn();
+}
