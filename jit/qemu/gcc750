@@ -1,0 +1,20 @@
+#!/usr/bin/env python3
+"""The xsdk compiler without its built-in -mpowerpc64: plain 32-bit PowerPC
+code that qemu-ppc runs (the JIT's PC test harness). Compiles through the
+driver's own commands (-###) with -mpowerpc64 dropped; links as the driver
+does. Not used by any console build."""
+import os, shlex, subprocess, sys
+G = os.path.expanduser("~/xsdk-gcc/bin/powerpc-xsdk-elf-gcc")
+args = sys.argv[1:]
+r = subprocess.run([G, "-###"] + args, capture_output=True, text=True)
+if r.returncode:
+    sys.stderr.write(r.stderr); sys.exit(r.returncode)
+for line in r.stderr.splitlines():
+    if not line.startswith(" "):
+        continue
+    cmd = [a for a in shlex.split(line) if a not in ("-mpowerpc64", "-mcall-xsdk")]
+    if cmd and os.path.basename(cmd[0]) == "cc1":
+        cmd[1:1] = ["-mno-powerpc64", "-mcall-sysv"]
+    rc = subprocess.run(cmd).returncode
+    if rc:
+        sys.exit(rc)

@@ -1,0 +1,52 @@
+/* x86 -> PowerPC JIT for the Xbox 360 (and 32-bit PowerPC under qemu-ppc,
+ * its PC test harness: jit/qemu). Translates basic blocks of integer x86 code
+ * into PowerPC in a caller-supplied executable pool; whatever it doesn't
+ * translate (x87, SSE, string ops, locked ops...) runs one instruction at a
+ * time on the interpreter (x86.h), so jit_run is a drop-in for x86_run with
+ * the same X86 state and X86Stop results.
+ *
+ * Guest memory goes through a 4 KB page table filled lazily from guest_ptr
+ * (any guest model: ram base, flat, table). Device registers, unmapped pages
+ * and pages holding translated code (stores there drop the stale blocks) take
+ * a C slow path. Code written by C (file reads, the loader) must be reported
+ * with jit_invalidate; memory the runtime unmaps with jit_mem_changed.
+ *
+ * Not thread-safe by itself: one guest thread at a time in jit_run (the
+ * caller holds a lock). */
+#ifndef XB360_JIT_H
+#define XB360_JIT_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#include "x86.h"
+
+/* pool: writable and executable memory (xsdk: the .jit section). 0 on success. */
+int jit_init(void *pool, size_t bytes);
+/* As x86_run. */
+X86Stop jit_run(X86 *c, uint64_t max_insns);
+/* Guest bytes [va, va+len) changed behind the JIT's back. */
+void jit_invalidate(uint32_t va, uint32_t len);
+/* Guest mappings changed (unmapped or moved): forget the page table. */
+void jit_mem_changed(void);
+/* Before jit_init: every block returns to C, which keeps the last 64 block
+ * starts and registers; jit_debug_dump prints them (after a crash). */
+void jit_set_debug(int on);
+void jit_debug_dump(void (*out)(const char *line));
+/* The opcodes the interpreter ran for the JIT since the last report, most first. */
+void jit_report(void (*out)(const char *line));
+/* Drops every translation. */
+void jit_flush(void);
+
+typedef struct JitStats {
+    uint64_t blocks, insns_jit, insns_interp, enters, flushes, smc, refound;
+    uint64_t slow, mmio;        /* memory accesses on the C slow path; of those, MMIO */
+} JitStats;
+extern JitStats g_jit_stats;
+/* Timing experiments only (results may be wrong): code translated after a
+ * change leaves out these checks. */
+#define JIT_BENCH_NO_RESCHK 1   /* x87 single results' range */
+#define JIT_BENCH_NO_OPCHK 2    /* x87 operands' single / NaN checks */
+extern unsigned jit_bench_flags;
+
+#endif
