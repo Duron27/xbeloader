@@ -22,8 +22,12 @@ target_compile_options(xbcore PRIVATE -Wall -Wextra -O2)
 
 if(XSDK)
 	option(XB360_VULKAN "Link vulkan4xenon for live 360 TV rendering" ON)
-	set(XB360_V4X_DIR "/home/arinmal/AndroidStudioProjects/openmw-xenon/sources/xenosworks/vulkan4xenon"
+	# vulkan4xenon checkout: -DXB360_V4X_DIR=... or the VULKAN4XENON_DIR env var
+	set(XB360_V4X_DIR "$ENV{VULKAN4XENON_DIR}"
 		CACHE PATH "Path to vulkan4xenon checkout")
+	if(XB360_VULKAN AND NOT EXISTS "${XB360_V4X_DIR}/build/libvulkan4xenon.a")
+		message(STATUS "vulkan4xenon not found (set VULKAN4XENON_DIR); building without TV rendering")
+	endif()
 	if(XB360_VULKAN AND EXISTS "${XB360_V4X_DIR}/build/libvulkan4xenon.a")
 		add_executable(xbox360 xenon/main.c gfx/vk_nv2a.c)
 		target_compile_definitions(xbox360 PRIVATE XB360_V4X=1)
