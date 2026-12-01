@@ -24,6 +24,9 @@
  * so flags at a faulting instruction needn't be exact. */
 #include "jit.h"
 
+unsigned jit_options;
+#define FAST_FP (jit_options & JIT_OPT_FAST_FP)   /* jit.h */
+
 #include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
@@ -409,6 +412,7 @@ struct Em {
 #define vcmpequw(d, a, b) VX_(134, d, a, b)
 #define vcmpequw_(d, a, b) VX_(134 | 1024, d, a, b)  /* CR6: bit 24 all true */
 #define vcmpgtuw(d, a, b) VX_(646, d, a, b)
+#define vcmpeqfp_(d, a, b) VX_(198 | 1024, d, a, b)  /* CR6: bit 24 all true (no NaN lane) */
 #define vslw(d, a, b) VX_(388, d, a, b)
 #define vsrw(d, a, b) VX_(644, d, a, b)
 #define vspltisw(d, i) VX_(908, d, (unsigned)(i) & 31, 0)
@@ -1531,11 +1535,17 @@ static void sse_need_rn(Em *em)
     andi_(0, 0, 0x6000);
     bail_if(em, BO_F, CR_EQ);
 }
+/* arithmetic only: fast FP rounds to nearest whatever MXCSR says (conversions still check) */
+static void sse_need_rn_arith(Em *em)
+{
+    if (!FAST_FP) sse_need_rn(em);
+}
 
 /* bail unless T4 holds a normal single (or +-0): the interpreter has the rest */
 static void sse_normal_or_bail(Em *em)
 {
     struct Bail *b;
+    if (FAST_FP) return;
     rlwinm(11, T4, 0, 1, 8);
     addis(11, 11, -0x80);
     lis(12, 0x7F00);
@@ -1602,7 +1612,7 @@ static void emit_sse_packed(Em *em, const Op *o, int ear)
         stw(T5, MHI(r), RC);
         return;
     default:                                    /* ADDPS MULPS SUBPS DIVPS */
-        sse_need_rn(em);
+        sse_need_rn_arith(em);
         sse_src4(em, o, ear);   /* memory first: a slow path keeps no FPRs */
         for (k = 0; k < 4; k++) stw(T4 + k, FSCR + 4 * k, 1);
         for (k = 0; k < 4; k++) lfs(1 + k, FSCR + 4 * k, 1);
@@ -1722,6 +1732,20 @@ static int emit_sse_vmx(Em *em, const Op *o, int ear)
     default: break;
     }
     /* ADDPS SUBPS MULPS */
+    if (FAST_FP) {
+        /* Microsoft's level: VMX as is, a NaN lane to the interpreter */
+        if (op == 0x58) vaddfp(8, d, src);
+        else if (op == 0x5C) vsubfp(8, d, src);
+        else {
+            vspltisw(6, -1);
+            vslw(6, 6, 6);
+            vmaddfp(8, d, src, 6);
+        }
+        vcmpeqfp_(9, 8, 8);
+        bail_if(em, BO_F, 24);
+        vor(d, 8, 8);
+        return 1;
+    }
     lwz(0, OFF(mxcsr), RC);
     andi_(0, 0, 0x6000);
     bail_if(em, BO_F, CR_EQ);
@@ -1894,13 +1918,17 @@ static void emit_sse_mem(Em *em, const Op *o, int ear)
         break;
     default: {                                      /* ADDSS MULSS SUBSS DIVSS */
         struct Bail *b;
-        sse_need_rn(em);
+        sse_need_rn_arith(em);
         sse_lfs(em, o, 1, ear);                     /* the memory operand first: a slow path's call keeps no FPRs */
         lfs(0, XO(r, 0), RC);
         if (op == 0x58) fadds(0, 0, 1);
         else if (op == 0x59) fmuls(0, 0, 1);
         else if (op == 0x5C) fsubs(0, 0, 1);
         else fdivs(0, 0, 1);
+        if (FAST_FP) {                              /* unchecked: straight into the register */
+            stfs(0, XO(r, 0), RC);
+            break;
+        }
         stfs(0, FSCR, 1);
         lwz(T4, FSCR, 1);
         /* only a normal result is certain to match (NaN, infinity, tiny: interpreter) */
@@ -2459,6 +2487,7 @@ static void x87_end(Em *em) { x87_norm(em); }
 /* bail when fr is a NaN */
 static void x87_not_nan(Em *em, int fr)
 {
+    if (FAST_FP) return;
     fcmpu0(fr, fr);
     bail_if(em, BO_F, CR_EQ);
 }
@@ -2479,6 +2508,7 @@ static void x87_single_op(Em *em, int fr)
     uint32_t *br = NULL;
     int s = em->fsrc[fr];
     if (em->fs >> fr & 1) return;
+    if (FAST_FP) return;
     if (s >= 0) {
         andis_(0, XBITS, 1u << s);
         br = em->p;
@@ -2495,6 +2525,7 @@ static void x87_single_op(Em *em, int fr)
 /* bail when the single in r holds a NaN (integer: no float compare) */
 static void x87_nan32(Em *em, int r)
 {
+    if (FAST_FP) return;
     rlwinm(11, r, 0, 1, 31);
     lis(12, 0x7F80);
     cmplw(11, 12);
@@ -2503,6 +2534,7 @@ static void x87_nan32(Em *em, int r)
 /* bail when the double whose high word is in r is a NaN or an infinity */
 static void x87_naninf64(Em *em, int r)
 {
+    if (FAST_FP) return;
     rlwinm(11, r, 0, 1, 31);
     lis(12, 0x7FF0);
     cmplw(11, 12);
@@ -2537,7 +2569,7 @@ static void x87_arith(Em *em, int op)
      * exact, a product or quotient may have underflowed. The compares go to
      * three CR fields and one branch: on the Xenon a branch on a float
      * compare costs ~30 cycles, the compares a few. */
-    if (jit_bench_flags & JIT_BENCH_NO_RESCHK) { em->fs |= 1; return; }
+    if ((jit_bench_flags & JIT_BENCH_NO_RESCHK) || FAST_FP) { em->fs |= 1; return; }
     fabs_(3, 0);
     fcmpu_cr(1, 3, XMIN);
     fcmpu_cr(0, 3, XINF);

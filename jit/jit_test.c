@@ -711,6 +711,8 @@ int main(int argc, char **argv)
         fprintf(stderr, "setup failed\n");
         return 2;
     }
+    if (getenv("JIT_FAST_FP") && atoi(getenv("JIT_FAST_FP")))
+        jit_options |= JIT_OPT_FAST_FP;     /* expect mismatches on NaN / infinity / denormal cases only */
     if (argc > 2 && !strcmp(argv[1], "vec"))
         return vec(argv[2], &g);
     if (argc > 2 && !strcmp(argv[1], "one"))

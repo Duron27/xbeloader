@@ -49,4 +49,15 @@ extern JitStats g_jit_stats;
 #define JIT_BENCH_NO_OPCHK 2    /* x87 operands' single / NaN checks */
 extern unsigned jit_bench_flags;
 
+/* Options; code translated after a change uses them (jit_flush to apply now).
+ * JIT_OPT_FAST_FP: float exactness at the level of Microsoft's own 360
+ * emulator instead of the interpreter's. x87 arithmetic, loads and stores run
+ * on the host's double with no NaN/infinity/range checks (a NaN result keeps
+ * PowerPC's sign, not x86's); SSE packed math stays on VMX with only a NaN
+ * check of the result (VMX flushes denormals), no MXCSR rounding-mode check,
+ * and scalar results go unchecked. The x87 precision-control check per block
+ * and integer conversion overflow still bail. */
+#define JIT_OPT_FAST_FP 1
+extern unsigned jit_options;
+
 #endif

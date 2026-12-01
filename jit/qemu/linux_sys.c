@@ -85,6 +85,8 @@ void start_c(long *sp)
 {
     int argc = (int)sp[0];
     char **argv = (char **)(sp + 1);
+    extern char **environ;
+    environ = argv + argc + 1;          /* the strings after argv's NULL: getenv works */
     /* no constructors in the test programs */
     _exit(main(argc, argv));
 }
