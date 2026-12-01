@@ -73,6 +73,90 @@ python3 xbox360/scripts/xbdm.py run xeloader.xex
 - The menu is reached ~100 s in, so use XELOADER_SECONDS ≥ 150.
 - Logs land in `tmp/console/net_log/<date>-<time>-192.168.1.65.log`.
 
+### Console access reference
+
+**The console:**
+- RGH Xbox 360 running the Aurora dashboard, at **192.168.1.65**.
+- Every script takes `XENON_HOST` / `XENON_FTP` to override the address, and `XENON_FTP_LOGIN` for the login.
+- Aurora must be running for FTP to work.
+
+**FTP:**
+- Port 21, login `xboxftp:xboxftp`.
+- The root lists `Hdd1 HddX Game System OnBoardMU`.
+- Filenames with spaces must be URL-encoded (`%20`).
+
+```sh
+curl -s --user xboxftp:xboxftp ftp://192.168.1.65/Hdd1/Games/OG%20XboX/           # list
+curl -s --user xboxftp:xboxftp -o xeloader.log \
+     "ftp://192.168.1.65/Hdd1/Games/OG%20XboX/xeloader.log"                        # pull the on-console log
+curl -s --user xboxftp:xboxftp -T file "ftp://192.168.1.65/Hdd1/Games/OG%20XboX/"  # upload
+```
+
+**Folders on the console:**
+- **`Hdd1\Games\OG XboX`** is our work folder. On the console it's `game:` and the loader's `RECOMP_XBOX_ROOT`. It holds:
+  - `xeloader.xex` (the build)
+  - `xeloader.cfg` (what to run)
+  - `net_log.txt` (where to send the live log)
+  - `xeloader.log` (the full log, written on the console)
+  - the emulated disk folders `C/ E/ F/ G/ System/`
+  - `Games/<name>/game/` for uploaded games
+- **Don't touch anything outside it.**
+- **Morrowind:** `Hdd1\Games\Morrowind Game of the Year\Default.xbe`. It's the user's own copy and **read only**. Refer to it as `hdd:\Games\Morrowind Game of the Year\Default.xbe`.
+- `HddX\Compatibility` holds Microsoft's emulator (see §6).
+
+**`xeloader.cfg`** is written by push-xeloader.sh, CRLF line endings:
+- The first line that isn't `KEY=VALUE` is the XBE to run.
+- `KEY=VALUE` lines become environment variables.
+
+The script always adds:
+```
+RECOMP_XBOX_ROOT=game: RECOMP_FB_WINDOW=1 RECOMP_VULKAN=1 RECOMP_PB_EXEC=1
+RECOMP_VK_SCALE=1 RECOMP_FXAA=0 RECOMP_USB=1 RECOMP_GUEST_CPUS=one RECOMP_EXIT_AFTER=$XELOADER_SECONDS
+```
+and then whatever is in `$XELOADER_ENV`. The run exits by itself after `XELOADER_SECONDS` (default 90). It's not a crash when it stops there.
+
+**`push-xeloader.sh`:**
+- Usage: `push-xeloader.sh <game|console XBE path> [--with-game]`.
+- `<game>` is a folder under `360_OS/OG XboX/Games` and gets uploaded with `--with-game`. **Never upload Morrowind this way**; use its console path.
+- Without `XENON_NO_REBOOT=1` it first reboots to Aurora over XBDM. This often leads to a black-screen launch.
+
+**openxbdm** (debug monitor, TCP 730), via `xbox360/scripts/xbdm.py`:
+```sh
+python3 xbox360/scripts/xbdm.py run xeloader.xex      # magicboot Hdd:\Games\OG XboX\xeloader.xex
+python3 xbox360/scripts/xbdm.py reboot                # back to Aurora
+python3 xbox360/scripts/xbdm.py cmd "<xbdm command>"  # raw command, prints the reply
+```
+- XBDM paths use `Hdd:`, not `Hdd1`.
+- `getfile` returns "access denied", so pull files over FTP.
+- `run` replies `200- OK` when the launch was accepted. That doesn't mean it started. Watch the net_log for `[jit] x86 -> PowerPC JIT on`. If nothing arrives within ~30 s, it's the black screen: have the user reboot by hand and run `xbdm.py run` again (no re-upload needed).
+
+**Screenshot:** `python3 xbox360/scripts/shot360.py [out.png]` (default `tmp/console/shot.png`). It only captures the top 240 rows of the 1280-wide front buffer.
+
+**Live log:** the console sends each log line over UDP to the PC named in `net_log.txt` (written by the push script), port 7371. `net_log.py` writes one file per run in `tmp/console/net_log/`.
+
+**Reading results:**
+```sh
+L=tmp/console/net_log/<run>.log
+# bench numbers (RECOMP_JIT_BENCH=1)
+grep -E '\[bench\]|\[jit\]' $L
+# stall-frame distribution (RECOMP_STALL_PROF=1)
+grep -oE '^\[stall\] [0-9]+ ms' $L | awk '{print $2}' | sort -n | awk '{a[NR]=$1} END{printf "n=%d median=%d p90=%d max=%d\n",NR,a[int(NR/2)+1],a[int(NR*0.9)+1],a[NR]}'
+# where stall time goes, summed over all stall frames
+grep '^\[stall\]' $L | grep -oE '000[0-9A-F]{5}:[0-9]+' | awk -F: '{a[$1]+=$2;t+=$2} END{for(k in a) printf "%s %d %.1f%%\n",k,a[k],100*a[k]/t}' | sort -k2 -rn | head
+# fps / GPU split (RECOMP_VK_STATS=1)
+grep '\[nv2a-vk\]' $L
+```
+
+Baselines without fast FP (same build otherwise):
+- Runs `20261201-085840`, `091741`, `092907`, `093521`.
+- Stall median 300–351 ms, p90 392–466 ms.
+
+Fast-FP run: `20261201-120657` and `120755` (one run split across two files).
+
+**Pulling Microsoft's emulator again** (already done; the files are in `tmp/hddx/`):
+1. `curl --user xboxftp:xboxftp ftp://192.168.1.65/HddX/Compatibility/` lists it.
+2. Unpack with `tmp/xexunpack/xexunpack in.xex out.pe` (LZX via libmspack's lzxd.c, in `tmp/xexunpack/mspack/`).
+
 **Useful env switches** (in XELOADER_ENV):
 
 | Switch | What it does |
