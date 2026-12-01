@@ -245,7 +245,11 @@ static void jit_setup(void)
     g_xbox_code_written = jit_code_written;
     g_xbox_mem_changed = jit_mem_changed_hook;
     s_jit = 1;
-    fprintf(stderr, "[jit] x86 -> PowerPC JIT on: %u KB code pool at %p\n", (unsigned)(bytes >> 10), base);
+    e = getenv("RECOMP_JIT_FAST_FP");
+    if (e && atoi(e))
+        jit_options |= JIT_OPT_FAST_FP;
+    fprintf(stderr, "[jit] x86 -> PowerPC JIT on: %u KB code pool at %p%s\n", (unsigned)(bytes >> 10), base,
+            (jit_options & JIT_OPT_FAST_FP) ? ", fast FP (RECOMP_JIT_FAST_FP)" : "");
 }
 
 static void stall_where(X86 *c, int where);
@@ -1026,7 +1030,13 @@ static void jit_bench(void)
     jit_lock();
     fprintf(stderr, "[bench] JIT timing on the hardware, scratch at 0x%08X\n", base);
     s_bench_cw = 0x023F;                /* double precision: Morrowind's own control word */
-    bench_variant(0, "double precision (the game's)");
+    {
+        unsigned saved = jit_options;
+        bench_variant(0, "double precision (the game's)");
+        jit_options = saved | JIT_OPT_FAST_FP;
+        bench_variant(0, "double, fast FP (MS-level checks)");
+        jit_options = saved;
+    }
     s_bench_cw = 0x007F;
     bench_variant(0, "single precision");
     bench_variant(JIT_BENCH_NO_RESCHK | JIT_BENCH_NO_OPCHK, "single, no checks");
