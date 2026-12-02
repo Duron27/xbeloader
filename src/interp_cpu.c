@@ -48,7 +48,7 @@
 #include <sys/mman.h>
 #include <time.h>
 #include <ucontext.h>
-#if defined(__XSDK__)
+#if defined(__XSDK__) || defined(__ORBIS__)
 #define gettid() ((int)(uintptr_t)pthread_self())
 #endif
 #include <unistd.h>
@@ -593,7 +593,9 @@ static InterpThread *s_sthreads[STALL_THREADS];
 static int s_nsthreads;
 static StallSample *s_sring;
 static volatile uint32_t s_shead;
+#if defined(__XSDK__)
 extern volatile int g_jit_translating __attribute__((weak));
+#endif
 
 static void *stall_sampler(void *arg)
 {
@@ -606,8 +608,10 @@ static void *stall_sampler(void *arg)
             InterpThread *t = s_sthreads[i];
             StallSample *e = &s_sring[s_shead++ & (STALL_RING - 1)];
             int w = t->where;
+#if defined(__XSDK__)
             if (w == 4 && &g_jit_translating && g_jit_translating)
                 w = 3;              /* translating (or another thread is, while this one runs) */
+#endif
             e->t = now; e->sid = (uint8_t)i; e->where = (uint8_t)w;
             e->kslot = t->kslot; e->eip = t->cpu.eip;
             { extern volatile int g_nv2a_gpu_state; int g = g_nv2a_gpu_state; e->gpu = (uint8_t)(g < 0 ? 0 : g > 31 ? 31 : g); }
@@ -1245,7 +1249,7 @@ int native_ctx_is_guest(const void *ucontext)
 
 /* SuspendThread on another thread signals it and waits for the ack; the
  * target parks at its next slice boundary or kernel call (INTERP_SLICE). */
-#if !defined(__XSDK__) && !defined(_WIN32)
+#if !defined(__XSDK__) && !defined(_WIN32) && !defined(__ORBIS__)
 static void suspend_signal(int sig, siginfo_t *si, void *ucv)
 {
     (void)sig; (void)si; (void)ucv;
@@ -1255,7 +1259,7 @@ static void suspend_signal(int sig, siginfo_t *si, void *ucv)
 
 int native_cpu_init(void)
 {
-#if !defined(__XSDK__) && !defined(_WIN32)
+#if !defined(__XSDK__) && !defined(_WIN32) && !defined(__ORBIS__)
     struct sigaction sa;
 #endif
 
@@ -1266,7 +1270,7 @@ int native_cpu_init(void)
     s_guest.mmio_write = g_mmio_wr;
     s_guest.mmio_owns = xbox_MmioOwns;
 
-#if !defined(__XSDK__) && !defined(_WIN32)
+#if !defined(__XSDK__) && !defined(_WIN32) && !defined(__ORBIS__)
     /* A nudge for a thread blocked in a host call; xsdk has no signals, and
      * there a suspended thread parks at its next slice or kernel call. */
     memset(&sa, 0, sizeof sa);

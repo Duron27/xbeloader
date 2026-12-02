@@ -128,7 +128,7 @@ static uint32_t xbe_entry(const uint8_t *x, size_t n)
 
 /* ── Faults ──────────────────────────────────────────────── */
 
-#if !defined(__XSDK__) && !defined(_WIN32)
+#if !defined(__XSDK__) && !defined(_WIN32) && !defined(__ORBIS__)
 static sigset_t g_term_set;
 
 static void *term_waiter(void *arg)
@@ -367,7 +367,7 @@ static int xbe_has_section(const char *path, const char *want)
  * range the layout then cannot reserve ("File exists"). Hold all of it as a
  * PROT_NONE placeholder from the start of main and let it go immediately
  * before the layout maps the guest. */
-#if !defined(__XSDK__) && !defined(_WIN32)
+#if !defined(__XSDK__) && !defined(_WIN32) && !defined(__ORBIS__)
 #include <sys/mman.h>
 #define GUEST_HOLD_LO  0x00010000ull
 #define GUEST_HOLD_HI  0x100000000ull

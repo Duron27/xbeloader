@@ -7,6 +7,11 @@ project(xbeloader C)
 # builds only the interpreter loader, in the guest-address-table model.
 if(XSDK)
     set(XBOXRECOMP_GUEST_TABLE ON CACHE BOOL "" FORCE)
+elseif(PS4)
+    # PlayStation 4 (OpenOrbis toolchain): interpreter loader in the
+    # guest-address-table model, NV2A Vulkan over PS4-OpenGNM/vulkan-ps4.
+    set(XBOXRECOMP_GUEST_TABLE ON CACHE BOOL "" FORCE)
+    set(XBOXRECOMP_BUILD_D3D8 OFF CACHE BOOL "" FORCE)
 elseif(WIN32)
     # Windows x64 (cmake/build-windows.sh, clang-cl): only the interpreter
     # loader, in the guest-address-table model -- the host CPU path needs
@@ -26,7 +31,7 @@ endif()
 # The guest owns the low 4 GB of the address space, so the host binary must
 # be position independent and load above it: everything is built -fPIE and
 # linked -pie, the runtime libraries included.
-if(NOT XSDK AND NOT WIN32)
+if(NOT XSDK AND NOT WIN32 AND NOT PS4)
     set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 endif()
 
@@ -70,6 +75,8 @@ else()
 endif()
 if(XSDK)
     target_compile_options(xb_interp_core PRIVATE -O2 -ffp-contract=off -fno-fast-math)
+elseif(PS4)
+    target_compile_options(xb_interp_core PRIVATE -O2 -msse2 -mfpmath=sse -ffp-contract=off -fno-fast-math)
 elseif(WIN32)
     # clang-cl: SSE2 is the x64 baseline; no contraction, as above.
     target_compile_options(xb_interp_core PRIVATE /O2 -ffp-contract=off -fno-fast-math)
@@ -107,6 +114,12 @@ if(XSDK)
     # The 360's executable: an xsdk ELF, packed as a XEX.
     set_target_properties(xbeloader-interp PROPERTIES OUTPUT_NAME xeloader SUFFIX ".elf")
     xsdk_add_xex(xbeloader-interp NAME "xeloader")
+elseif(PS4)
+    # PlayStation 4: OpenOrbis ELF converted into eboot.bin (FSELF).
+    set_target_properties(xbeloader-interp PROPERTIES OUTPUT_NAME xbeloader SUFFIX ".elf")
+    if(COMMAND ps4_add_fself)
+        ps4_add_fself(xbeloader-interp)
+    endif()
 elseif(WIN32)
     # The Windows build is the only loader there; called xbeloader.exe.
     set_target_properties(xbeloader-interp PROPERTIES OUTPUT_NAME xbeloader)
@@ -115,7 +128,21 @@ else()
 endif()
 set_target_properties(xbeloader-interp PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_SOURCE_DIR}/bin")
-if(XBOXRECOMP_GUEST_TABLE AND NOT XSDK AND NOT WIN32)
+if(PS4)
+    # The same loader as a library for a front end to link in (Theseus on the
+    # PS4 runs games inside its own app): main becomes xbeloader_main.
+    add_library(xbeloader_embed STATIC src/main.c src/interp_cpu.c)
+    target_compile_definitions(xbeloader_embed PRIVATE main=xbeloader_main XBELOADER_EMBEDDED=1)
+    target_include_directories(xbeloader_embed PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/src
+        ${XBOXRECOMP_DIR}/include
+        ${XBOXRECOMP_DIR}/src
+        ${XBOXRECOMP_DIR}/src/kernel
+    )
+    target_link_libraries(xbeloader_embed PRIVATE xb_interp_core xboxrecomp)
+    target_compile_options(xbeloader_embed PRIVATE -O2 -g)
+endif()
+if(XBOXRECOMP_GUEST_TABLE AND NOT XSDK AND NOT WIN32 AND NOT PS4)
     # The table-model build that tests the 360's memory layout on the PC.
     set_target_properties(xbeloader-interp PROPERTIES OUTPUT_NAME xbeloader-interp-table)
 endif()
