@@ -11,6 +11,7 @@
 #include "jit.h"
 #include "x86_vec.h"
 
+static int s_fuzz_sane;   /* JIT_FUZZ_SANE */
 static X86Stop run_jit(X86 *c)
 {
     jit_invalidate(X86VEC_CODE, 0x1000);
@@ -390,6 +391,21 @@ static void setup(Guest *g, X86 *c, const Prog *p, uint32_t seed)
             c->fpu_top = (x >> 16) & 7;
             c->fcw = cw[(x >> 20) & 3];
         }
+        if (s_fuzz_sane) {
+            /* JIT_FUZZ_SANE=1: only the state fast FP promises to match on -- MXCSR as at
+             * boot, normal values, the control word the mode is for (FAST_FP=2: single) */
+            c->mxcsr = 0x1F80;
+            for (j = 0; j < 8; j++)
+                for (k = 0; k < 4; k++) {
+                    x ^= x << 13; x ^= x >> 17; x ^= x << 5;
+                    c->xmm[j][k] = (x & 0x807FFFFFu) | (0x3C000000u + ((x >> 8) & 0x07800000u));
+                }
+            for (j = 0; j < 8; j++) {
+                x ^= x << 13; x ^= x >> 17; x ^= x << 5;
+                c->st[j] = (double)((float)((int32_t)x % 100000) / 64.0f);
+            }
+            c->fcw = (jit_options & JIT_OPT_X87_VMX) ? 0x007F : 0x027F;
+        }
     }
     c->eip = FZ_CODE;
 }
@@ -711,8 +727,12 @@ int main(int argc, char **argv)
         fprintf(stderr, "setup failed\n");
         return 2;
     }
-    if (getenv("JIT_FAST_FP") && atoi(getenv("JIT_FAST_FP")))
+    s_fuzz_sane = getenv("JIT_FUZZ_SANE") && atoi(getenv("JIT_FUZZ_SANE"));
+    if (getenv("JIT_FAST_FP") && atoi(getenv("JIT_FAST_FP"))) {
         jit_options |= JIT_OPT_FAST_FP;     /* expect mismatches on NaN / infinity / denormal cases only */
+        if (atoi(getenv("JIT_FAST_FP")) >= 2)
+            jit_options |= JIT_OPT_X87_VMX;
+    }
     if (argc > 2 && !strcmp(argv[1], "vec"))
         return vec(argv[2], &g);
     if (argc > 2 && !strcmp(argv[1], "one"))

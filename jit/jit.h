@@ -41,8 +41,17 @@ void jit_flush(void);
 typedef struct JitStats {
     uint64_t blocks, insns_jit, insns_interp, enters, flushes, smc, refound;
     uint64_t slow, mmio;        /* memory accesses on the C slow path; of those, MMIO */
+    uint64_t hooks;             /* native hook hits */
 } JitStats;
 extern JitStats g_jit_stats;
+
+/* Native C hook registered at a guest function entry VA (e.g., byte-signature-
+ * matched shared XDK library routine). Returns non-zero if handled (updating
+ * c->r[], c->eip, and guest RAM), or 0 to fall back to the translated x86
+ * block with no side effects. */
+typedef int (*JitHookFn)(X86 *c, void *user);
+void jit_hook_clear(void);
+int  jit_hook_add(uint32_t eip, JitHookFn fn, void *user);
 /* Timing experiments only (results may be wrong): code translated after a
  * change leaves out these checks. */
 #define JIT_BENCH_NO_RESCHK 1   /* x87 single results' range */
@@ -58,6 +67,16 @@ extern unsigned jit_bench_flags;
  * and scalar results go unchecked. The x87 precision-control check per block
  * and integer conversion overflow still bail. */
 #define JIT_OPT_FAST_FP 1
+/* JIT_OPT_X87_VMX (RECOMP_JIT_FAST_FP=2): keep the x87 stack splatted in VMX
+ * (v12-v19) as single precision, whatever the control word says. Known loss
+ * (qemu fuzz, 2026-12-01): FILD of an integer past 2^24 is rounded (vcfsx for
+ * m32; m64 is interpreted but rounded again when the stack reloads into VMX),
+ * so 64-bit tick counts, fild/fistp qword copies and big integer math lose
+ * precision; FDIV is vrefp + one Newton step, not correctly rounded; values
+ * beyond float range overflow where x87 keeps them. Opt-in per game only,
+ * until blocks can switch between double (FPR) and VMX x87 (as Microsoft's
+ * emulator does with FPVMismatchGlue). */
+#define JIT_OPT_X87_VMX 2
 extern unsigned jit_options;
 
 #endif

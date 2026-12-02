@@ -26,6 +26,9 @@
 
 unsigned jit_options;
 #define FAST_FP (jit_options & JIT_OPT_FAST_FP)   /* jit.h */
+#define X87_VMX (jit_options & JIT_OPT_X87_VMX)   /* jit.h */
+static int s_gen_fv = -1;       /* X87_VMX mode gen_shared() was emitted for */
+static int s_gen_ffp = -1;      /* FAST_FP mode gen_shared() was emitted for */
 
 #include <stddef.h>
 #include <stdlib.h>
@@ -207,13 +210,36 @@ static uint32_t h_wr(X86 *c, uint32_t va, uint32_t v, uint32_t sz)
 /* ── Code pool, block table ────────────────────────────────── */
 
 typedef struct JitShared {
-    uint32_t helper[8];         /* -64: h_rd, h_wr, h_flags, h_step, h_mmx */
+    uint32_t helper[8];         /* -64: h_rd, h_wr, h_flags, h_step, h_mmx, h_hook */
     uint32_t pt;                /* -32: the page table */
     uint32_t ram;               /* -28: host address of guest VA 0 (guest RAM, 0-64 MB, one block) */
     uint32_t pad[6];
     struct { uint32_t eip, code; } hash[1u << 16];
 } JitShared;
-enum { H_RD = -64, H_WR = -60, H_FLAGS = -56, H_STEP = -52, H_MMX = -48, H_PT = -32, H_RAM = -28 };
+enum { H_RD = -64, H_WR = -60, H_FLAGS = -56, H_STEP = -52, H_MMX = -48, H_HOOK = -44, H_PT = -32, H_RAM = -28 };
+
+#define MAX_HOOKS 64
+typedef struct JitHook { uint32_t eip; JitHookFn fn; void *user; } JitHook;
+static JitHook s_hooks[MAX_HOOKS];
+static uint32_t s_nhooks;
+static int hook_find(uint32_t eip)
+{
+    uint32_t i;
+    for (i = 0; i < s_nhooks; i++)
+        if (s_hooks[i].eip == eip && s_hooks[i].fn)
+            return (int)i;
+    return -1;
+}
+static uint32_t h_hook(X86 *c, uint32_t hi)
+{
+    int ok;
+    if (hi >= s_nhooks || !s_hooks[hi].fn)
+        return 0;
+    ok = s_hooks[hi].fn(c, s_hooks[hi].user);
+    if (ok)
+        g_jit_stats.hooks++;
+    return (uint32_t)(ok != 0);
+}
 /* the page table follows JitShared: RPT = &hash + HASH_BYTES */
 #define HASH_BYTES 0x80000
 
@@ -259,13 +285,14 @@ static void flush_code(void *p, size_t n);
 static uint32_t *s_next;
 static void link_patch(Link *l, const uint32_t *to)
 {
-    *l->site = 18u << 26 | ((uint32_t)((to - l->site) * 4) & 0x3FFFFFCu);
+    uint32_t lk = *l->site & 1u;        /* keep LK bit for bl (K_CALL) */
+    *l->site = 18u << 26 | ((uint32_t)((to - l->site) * 4) & 0x3FFFFFCu) | lk;
     flush_code(l->site, 4);
 }
 
 static JitShared *s_sh;
 static uint32_t *s_pool, *s_pool_end, *s_code0, *s_cur;
-static uint32_t *s_entry_fn, *s_dispatch, *s_exit, *s_miss;
+static uint32_t *s_entry_fn, *s_dispatch, *s_exit, *s_miss, *s_mmx_top0, *s_spill, *s_unspill, *s_hook;
 static uint32_t *s_next;         /* (declared above) where blocks go next: s_dispatch, or s_miss when debugging */
 static int s_debug;
 
@@ -300,14 +327,15 @@ static uint32_t X_(unsigned rt, unsigned ra, unsigned rb, unsigned xo)
 struct XC {
     uint8_t rot, full, empty, fcw;
     uint8_t sgl;            /* slots known to hold a single (so not a NaN) */
+    uint8_t mmx;            /* x87_mmx(0) already ensured TOP==0, full==0xFF, sgl==0 */
+    uint32_t xb_clr, xb_set;/* pending lazy updates to XBITS (r15): (r15 & ~clr) | set */
 };
 struct Stub {
     uint32_t *br, *back;
     uint32_t eip;
     uint8_t store, sz, ra, rv, k, n;   /* n words (mem_n), else 1 */
-    uint8_t vec;            /* 16 bytes to or from VMX register rv (mem_vec) */
-    uint8_t ram;            /* a load tried as guest RAM first: br2 also leads here, and the page table comes next */
-    uint32_t *br2;
+    uint8_t vec;            /* 16 bytes to or from VMX register rv (mem_vec); 2 = aligned RAM fast path */
+    uint8_t ram;            /* a load tried as guest RAM first: the page table comes next */
     struct XC xc;           /* the x87 state at the instruction's start, for the fault path */
 };
 #define MAX_STUBS 256
@@ -329,6 +357,10 @@ struct Em {
     uint32_t *ex_site[16];
     uint32_t ex_eip[16];
     int nex;
+    /* intra-block guest-memory load/store forwarding cache (32-bit simple [base+disp]) */
+    struct { uint8_t valid, base; uint32_t disp; unsigned age; } gmc[2]; /* T6 (r9), T7 (r10) */
+    struct { uint8_t valid, base; uint32_t disp; unsigned age; } fmc[3]; /* v8, v9, v10 (X87_VMX) */
+    unsigned mc_tick;
 };
 
 #define addi(rt, ra, i) E(D_(14, rt, ra, i))
@@ -371,7 +403,7 @@ struct Em {
 #define rlwinm_(ra, rs, sh, mb, me) E(21u << 26 | (rs) << 21 | (ra) << 16 | (sh) << 11 | (mb) << 6 | (me) << 1 | 1u)
 #define lbzx(rt, ra, rb) E(X_(rt, ra, rb, 87))
 #define rlwimi(ra, rs, sh, mb, me) E(20u << 26 | (rs) << 21 | (ra) << 16 | (sh) << 11 | (mb) << 6 | (me) << 1)
-#define mr(ra, rs) do { if ((ra) != (rs)) or_(ra, rs, rs); } while (0)
+#define mr(ra, rs) do { int _ra_ = (ra), _rs_ = (rs); if (_ra_ != _rs_) or_(_ra_, _rs_, _rs_); } while (0)
 #define clr32(r) do { if (PPC64) rlwinm(r, r, 0, 0, 31); } while (0)
 #define slw(ra, rs, rb) E(X_(rs, ra, rb, 24))
 #define srw(ra, rs, rb) E(X_(rs, ra, rb, 536))
@@ -402,29 +434,43 @@ struct Em {
 #define vaddfp(d, a, b) VX_(10, d, a, b)
 #define vsubfp(d, a, b) VX_(74, d, a, b)
 #define vmaddfp(d, a, c, b) VA_(46, d, a, b, c)    /* d = a * c + b */
+#define vnmsubfp(d, a, c, b) VA_(47, d, a, b, c)   /* d = -(a * c - b) = b - a * c */
 #define vperm(d, a, b, c) VA_(43, d, a, b, c)
+#define vsel(d, a, b, c) VA_(42, d, a, b, c)       /* (a & ~c) | (b & c) */
 #define vand(d, a, b) VX_(1028, d, a, b)
 #define vandc(d, a, b) VX_(1092, d, a, b)          /* a & ~b */
 #define vor(d, a, b) VX_(1156, d, a, b)
 #define vxor(d, a, b) VX_(1220, d, a, b)
+#define vnor(d, a, b) VX_(1284, d, a, b)
 #define vmrghw(d, a, b) VX_(140, d, a, b)
 #define vmrglw(d, a, b) VX_(396, d, a, b)
 #define vcmpequw(d, a, b) VX_(134, d, a, b)
 #define vcmpequw_(d, a, b) VX_(134 | 1024, d, a, b)  /* CR6: bit 24 all true */
 #define vcmpgtuw(d, a, b) VX_(646, d, a, b)
+#define vcmpeqfp(d, a, b) VX_(198, d, a, b)
 #define vcmpeqfp_(d, a, b) VX_(198 | 1024, d, a, b)  /* CR6: bit 24 all true (no NaN lane) */
 #define vslw(d, a, b) VX_(388, d, a, b)
 #define vsrw(d, a, b) VX_(644, d, a, b)
+#define vspltw(d, b, u) VX_(652, d, u, b)
 #define vspltisw(d, i) VX_(908, d, (unsigned)(i) & 31, 0)
 #define vspltisb(d, i) VX_(780, d, (unsigned)(i) & 31, 0)
+#define vrefp(d, b) VX_(266, d, 0, b)
+#define vrfin(d, b) VX_(522, d, 0, b)
+#define vcfsx(d, b, u) VX_(842, d, u, b)
+#define vctsxs(d, b, u) VX_(970, d, u, b)
 #define lvx(vd, ra, rb) E(X_(vd, ra, rb, 103))
 #define stvx(vs, ra, rb) E(X_(vs, ra, rb, 231))
+#define lvewx(vd, ra, rb) E(X_(vd, ra, rb, 71))
+#define stvewx(vs, ra, rb) E(X_(vs, ra, rb, 199))
 #define lvsl(vd, ra, rb) E(X_(vd, ra, rb, 6))
+#define XVF 12                  /* x87 stack in v12-v19 when X87_VMX (splatted singles) */
 #define VXR(i) (20 + (i))       /* xmm i lives in v20+i inside JIT code */
 #define VSWAP 28
 #define VABS 29         /* 0x7FFFFFFF in every word */
-#define VINF 30         /* 0x7F800000 */
-#define VTHR 31         /* 0x20000000 (2^-63) */                /* the byte swap within words (entry) */
+#define VINF 30         /* 0x7F800000 (normal mode) / -0.0f (FAST_FP) */
+#define VTHR 31         /* 0x20000000 (normal mode) / byte 3 splat (FAST_FP) */
+#define VNEG0 30        /* -0.0f in FAST_FP */
+#define V3 31           /* {3,3,...,3} in FAST_FP */
 #define fabs_(t, b) E(63u << 26 | (unsigned)(t) << 21 | (unsigned)(b) << 11 | 264u << 1)
 #define mfcr(rt) E(0x7C000026u | (unsigned)(rt) << 21)
 #define lfs(ft, d, ra) E(D_(48, ft, ra, d))
@@ -446,10 +492,12 @@ struct Em {
 #define fctiwz(t, b) E(63u << 26 | (unsigned)(t) << 21 | (unsigned)(b) << 11 | 15u << 1)
 #define mflr(rt) E(0x7C0802A6u | (unsigned)(rt) << 21)
 #define mtlr(rs) E(0x7C0803A6u | (unsigned)(rs) << 21)
+#define mfctr(rt) E(0x7C0902A6u | (unsigned)(rt) << 21)
 #define mtctr(rs) E(0x7C0903A6u | (unsigned)(rs) << 21)
 #define bctr() E(0x4E800420u)
 #define bctrl() E(0x4E800421u)
 #define blr() E(0x4E800020u)
+#define beqlr() E(0x4D820020u)
 
 /* branch condition: BO 12 = if the CR bit is set, 4 = if clear; bits of cr0 */
 enum { BO_T = 12, BO_F = 4, CR_LT = 0, CR_GT = 1, CR_EQ = 2 };
@@ -457,6 +505,11 @@ enum { BO_T = 12, BO_F = 4, CR_LT = 0, CR_GT = 1, CR_EQ = 2 };
 static void b_to(Em *em, const uint32_t *t)
 {
     uint32_t w = 18u << 26 | ((uint32_t)((t - em->p) * 4) & 0x3FFFFFCu);
+    E(w);
+}
+static void bl_to(Em *em, const uint32_t *t)
+{
+    uint32_t w = 18u << 26 | ((uint32_t)((t - em->p) * 4) & 0x3FFFFFCu) | 1u;
     E(w);
 }
 static void patch_bc(uint32_t *at, int bo, int bi, const uint32_t *t)
@@ -505,7 +558,8 @@ enum { T0 = 3, T1, T2, T3, T4, T5, T6, T7 };
 #define ESP RG(4)
 #define EBP RG(5)
 
-#define FRAME 640
+#define FRAME 816
+#define VSPILL 640     /* v8-v10 (48 B) + v12-v19 (128 B) spilled across C helper calls */
 #define F2SAVE 608     /* f22-f24: the x87 range check's constants */
 #define FSAVE 336      /* f14-f21, the x87 cache */
 #define VSAVE 400      /* v20-v31 (16-aligned) */
@@ -516,8 +570,8 @@ enum { T0 = 3, T1, T2, T3, T4, T5, T6, T7 };
 #define LRSAVE 320
 #define OFF(f) ((int)offsetof(X86, f))
 
-static void spill(Em *em) { int r; for (r = 3; r <= 10; r++) stw(r, SPILL + 4 * (r - 3), 1); }
-static void unspill(Em *em) { int r; for (r = 3; r <= 10; r++) lwz(r, SPILL + 4 * (r - 3), 1); }
+static void spill(Em *em) { bl_to(em, s_spill); }
+static void unspill(Em *em) { bl_to(em, s_unspill); }
 /* a register's value after spill(): temporaries from the spill area */
 static void arg_from(Em *em, int dst, int src)
 {
@@ -541,12 +595,76 @@ static int getreg(Em *em, int i, int sz, int t)
     rlwinm(t, RG(i - 4), 24, 24, 31);
     return t;
 }
+static void mc_kill_all(Em *em)
+{
+    em->gmc[0].valid = em->gmc[1].valid = 0;
+    em->fmc[0].valid = em->fmc[1].valid = em->fmc[2].valid = 0;
+}
+static void mc_kill_reg(Em *em, int r)
+{
+    int i;
+    for (i = 0; i < 2; i++) if (em->gmc[i].valid && em->gmc[i].base == r) em->gmc[i].valid = 0;
+    for (i = 0; i < 3; i++) if (em->fmc[i].valid && em->fmc[i].base == r) em->fmc[i].valid = 0;
+}
+static int mc_gpr_find(Em *em, int base, uint32_t disp)
+{
+    int i;
+    for (i = 0; i < 2; i++)
+        if (em->gmc[i].valid && em->gmc[i].base == base && em->gmc[i].disp == disp) {
+            em->gmc[i].age = ++em->mc_tick;
+            return T6 + i;
+        }
+    return -1;
+}
+static void mc_gpr_put(Em *em, int base, uint32_t disp, int vreg)
+{
+    int i, slot = 0;
+    for (i = 0; i < 2; i++)
+        if (em->gmc[i].valid && em->gmc[i].base == base && em->gmc[i].disp == disp) { slot = i; goto use; }
+    if (!em->gmc[0].valid) slot = 0;
+    else if (!em->gmc[1].valid) slot = 1;
+    else slot = em->gmc[0].age <= em->gmc[1].age ? 0 : 1;
+use:
+    mr(T6 + slot, vreg);
+    em->gmc[slot].valid = 1;
+    em->gmc[slot].base = (uint8_t)base;
+    em->gmc[slot].disp = disp;
+    em->gmc[slot].age = ++em->mc_tick;
+}
+static int mc_fv_find(Em *em, int base, uint32_t disp)
+{
+    int i;
+    for (i = 0; i < 3; i++)
+        if (em->fmc[i].valid && em->fmc[i].base == base && em->fmc[i].disp == disp) {
+            em->fmc[i].age = ++em->mc_tick;
+            return 8 + i;
+        }
+    return -1;
+}
+static void mc_fv_put(Em *em, int base, uint32_t disp, int vreg)
+{
+    int i, slot = 0;
+    for (i = 0; i < 3; i++)
+        if (em->fmc[i].valid && em->fmc[i].base == base && em->fmc[i].disp == disp) { slot = i; goto use; }
+    for (i = 0; i < 3; i++)
+        if (!em->fmc[i].valid) { slot = i; goto use; }
+    for (i = 1; i < 3; i++)
+        if (em->fmc[i].age < em->fmc[slot].age) slot = i;
+use:
+    vor(8 + slot, vreg, vreg);
+    em->fmc[slot].valid = 1;
+    em->fmc[slot].base = (uint8_t)base;
+    em->fmc[slot].disp = disp;
+    em->fmc[slot].age = ++em->mc_tick;
+}
+
 static void setreg(Em *em, int i, int sz, int v)
 {
     if (sz == 4) mr(RG(i), v);
     else if (sz == 2) rlwimi(RG(i), v, 0, 16, 31);
     else if (i < 4) rlwimi(RG(i), v, 0, 24, 31);
     else rlwimi(RG(i - 4), v, 8, 16, 23);
+    mc_kill_reg(em, sz == 1 && i >= 4 ? i - 4 : i);
 }
 
 /* ── Memory ────────────────────────────────────────────────── */
@@ -563,15 +681,21 @@ static void mem_op(Em *em, int store, int sz, int rv, int ra)
         /* guest RAM (64 KB to 64 MB, as the interpreter's guest_ptr): straight
          * at RRAM + va; the rest (mirrors, devices, the NULL page) the page
          * table in the stub, then C */
-        andis_(0, ra, 0xFC00);
+        addis(0, ra, -1);
+        rlwinm(12, 0, 16, 16, 31);
+        cmplwi(12, 0x03FE);
         s->br = em->p;
         E(0);
-        rlwinm_(0, ra, 0, 6, 15);
-        s->br2 = em->p;
-        E(0);
-        if (sz == 4) lwbrx(rv, RRAM, ra);
-        else if (sz == 2) lhbrx(rv, RRAM, ra);
-        else lbzx(rv, RRAM, ra);
+        if (PPC64) {
+            rlwinm(12, ra, 0, 0, 31);
+            if (sz == 4) lwbrx(rv, RRAM, 12);
+            else if (sz == 2) lhbrx(rv, RRAM, 12);
+            else lbzx(rv, RRAM, 12);
+        } else {
+            if (sz == 4) lwbrx(rv, RRAM, ra);
+            else if (sz == 2) lhbrx(rv, RRAM, ra);
+            else lbzx(rv, RRAM, ra);
+        }
         s->back = em->p;
         s->ram = 1;
         s->store = 0;
@@ -666,10 +790,100 @@ static void emit_stubs(Em *em)
     for (i = 0; i < em->nst; i++) {
         struct Stub *s = &em->st[i];
         uint32_t *fault_br;
-        patch_bc(s->br, BO_F, CR_EQ, em->p);
-        if (s->ram) {               /* not guest RAM: the page table, as mem_op's usual path */
+        patch_bc(s->br, s->ram ? BO_T : BO_F, s->ram ? CR_GT : CR_EQ, em->p);
+        if (s->vec == 3) {          /* 4-byte splatted VMX load (X87_VMX) */
+            if (s->ram) {
+                uint32_t *slow;
+                rlwinm(12, s->ra, 22, 10, 29);
+                lwzx(11, RPT, 12);
+                rlwinm(0, 11, 0, 31, 31);        /* PT_SLOW */
+                rlwinm(12, s->ra, 0, 30, 31);    /* 4-byte align */
+                or_(0, 0, 12);
+                cmpwi(0, 0);
+                slow = em->p;
+                E(0);
+                rlwinm(11, 11, 0, 0, 29);
+                add(12, 11, s->ra);
+                clr32(12);
+                lvx(1, 0, 12);
+                lvsl(2, 0, 12);
+                if (s_gen_ffp > 0) vxor(2, 2, V3);
+                else { vspltisb(3, 3); vxor(2, 2, 3); }
+                vspltw(2, 2, 0);
+                vperm(s->rv, 1, 1, 2);
+                b_to(em, s->back);
+                patch_bc(slow, BO_F, CR_EQ, em->p);
+            }
+            spill(em);
+            arg_from(em, 4, s->ra);
+            li(5, 4);
+            mr(3, RC);
+            call_helper(em, H_RD);
+            stw(3, FSCR, 1);
+            lwz(0, OFF(stop), RC);
+            cmpwi(0, 0);
+            fault_br = em->p;
+            E(0);
+            unspill(em);
+            li(11, FSCR);
+            lvewx(s->rv, 1, 11);
+            vspltw(s->rv, s->rv, 0);
+            b_to(em, s->back);
+            patch_bc(fault_br, BO_F, CR_EQ, em->p);
+            x87_stub_flush(em, &s->xc);
+            addi(RBUD, RBUD, em->n - s->k);
+            limm(em, 3, s->eip);
+            li(4, EXIT_FAULT);
+            b_to(em, s_exit);
+            continue;
+        }
+        if (s->vec == 4) {          /* 4-byte splatted VMX store (X87_VMX, guest LE bytes in v0) */
+            li(11, FSCR);
+            stvewx(0, 1, 11);
+            spill(em);
+            arg_from(em, 4, s->ra);
+            li(11, FSCR);
+            lwbrx(5, 1, 11);
+            li(6, 4);
+            mr(3, RC);
+            call_helper(em, H_WR);
+            lwz(0, OFF(stop), RC);
+            cmpwi(0, 0);
+            fault_br = em->p;
+            E(0);
+            unspill(em);
+            b_to(em, s->back);
+            patch_bc(fault_br, BO_F, CR_EQ, em->p);
+            x87_stub_flush(em, &s->xc);
+            addi(RBUD, RBUD, em->n - s->k);
+            limm(em, 3, s->eip);
+            li(4, EXIT_FAULT);
+            b_to(em, s_exit);
+            continue;
+        }
+        if (s->ram && s->vec == 2) {    /* not aligned guest RAM: page table unaligned vector path */
             uint32_t *slow;
-            patch_bc(s->br2, BO_T, CR_EQ, em->p);
+            rlwinm(12, s->ra, 22, 10, 29);
+            lwzx(11, RPT, 12);
+            addi(0, s->ra, 15);
+            xor_(0, 0, s->ra);
+            rlwinm(0, 0, 22, 29, 29);
+            or_(0, 0, 11);
+            andi_(0, 0, 1 | 4);
+            slow = em->p;
+            E(0);
+            rlwinm(11, 11, 0, 0, 29);
+            add(12, 11, s->ra);
+            clr32(12);
+            lvx(1, 0, 12);
+            addi(11, 12, 15);
+            lvx(2, 0, 11);
+            lvsl(3, 0, 12);
+            vperm(s->rv, 1, 2, 3);
+            b_to(em, s->back);
+            patch_bc(slow, BO_F, CR_EQ, em->p);
+        } else if (s->ram) {        /* not guest RAM: the page table, as mem_op's usual path */
+            uint32_t *slow;
             rlwinm(12, s->ra, 22, 10, 29);
             lwzx(11, RPT, 12);
             andi_(0, 11, 1);
@@ -809,13 +1023,42 @@ static void emit_stubs(Em *em)
  * 16-aligned. Off the page, across it, MMIO, a code page or an unaligned
  * store: the slow path a word at a time. A load writes v only once it has
  * all 16 bytes; a store's v is a scratch register it may byte-swap. */
-static void mem_vec(Em *em, int store, int v, int ra)
+static void mem_vec(Em *em, int store, int v, int ra, int aligned)
 {
     struct Stub *s = &em->st[em->nst++];
     s->xc = em->xsnap;
     em->xst += x87_flush_words(&s->xc) + 20;
-    if (store)
-        vperm(v, v, v, VSWAP);              /* guest byte order, before the check (the slow path stores it) */
+    if (!store && aligned && s_ram_ok) {
+        addis(0, ra, -1);
+        rlwinm(12, 0, 16, 16, 31);
+        rlwimi(12, ra, 16, 12, 15);         /* also require ra & 15 == 0 */
+        cmplwi(12, 0x03FE);
+        s->br = em->p;
+        E(0);
+        if (PPC64) {
+            rlwinm(12, ra, 0, 0, 31);
+            lvx(v, RRAM, 12);
+        } else {
+            lvx(v, RRAM, ra);
+        }
+        s->back = em->p;
+        vperm(v, v, v, VSWAP);
+        s->store = 0;
+        s->sz = 4;
+        s->ra = (uint8_t)ra;
+        s->rv = (uint8_t)v;
+        s->n = 4;
+        s->vec = 2;
+        s->ram = 1;
+        s->eip = em->eip;
+        s->k = (uint8_t)em->k;
+        em->xst += 20;
+        return;
+    }
+    if (store) {
+        vperm(0, v, v, VSWAP);              /* guest byte order in v0, before the check (the slow path stores v0) */
+        v = 0;
+    }
     rlwinm(12, ra, 22, 10, 29);
     lwzx(11, RPT, 12);
     if (store) {
@@ -852,6 +1095,88 @@ static void mem_vec(Em *em, int store, int v, int ra)
     s->rv = (uint8_t)v;
     s->n = 4;
     s->vec = 1;
+    s->ram = 0;
+    s->eip = em->eip;
+    s->k = (uint8_t)em->k;
+}
+
+/* 4 bytes of little-endian guest memory at ra to/from splatted VMX register v (X87_VMX).
+ * Zero GPR/FSCR round trip on the fast path (4-byte aligned RAM). */
+static void mem_fv(Em *em, int store, int v, int ra)
+{
+    struct Stub *s = &em->st[em->nst++];
+    s->xc = em->xsnap;
+    em->xst += x87_flush_words(&s->xc) + 28;
+    if (!store) {
+        if (s_ram_ok) {
+            addis(0, ra, -1);
+            rlwinm(12, 0, 16, 16, 31);
+            rlwimi(12, ra, 16, 14, 15);     /* also require 4-byte align */
+            cmplwi(12, 0x03FE);
+            s->br = em->p;
+            E(0);
+            if (PPC64) {
+                rlwinm(12, ra, 0, 0, 31);
+                lvx(1, RRAM, 12);
+                lvsl(2, RRAM, 12);
+            } else {
+                lvx(1, RRAM, ra);
+                lvsl(2, RRAM, ra);
+            }
+            if (s_gen_ffp > 0) vxor(2, 2, V3);
+            else { vspltisb(3, 3); vxor(2, 2, 3); }
+            vspltw(2, 2, 0);
+            vperm(v, 1, 1, 2);
+            s->back = em->p;
+            s->ram = 1;
+        } else {
+            rlwinm(12, ra, 22, 10, 29);
+            lwzx(11, RPT, 12);
+            rlwinm(0, 11, 0, 31, 31);
+            rlwinm(12, ra, 0, 30, 31);
+            or_(0, 0, 12);
+            cmpwi(0, 0);
+            s->br = em->p;
+            E(0);
+            rlwinm(11, 11, 0, 0, 29);
+            add(12, 11, ra);
+            clr32(12);
+            lvx(1, 0, 12);
+            lvsl(2, 0, 12);
+            if (s_gen_ffp > 0) vxor(2, 2, V3);
+            else { vspltisb(3, 3); vxor(2, 2, 3); }
+            vspltw(2, 2, 0);
+            vperm(v, 1, 1, 2);
+            s->back = em->p;
+            s->ram = 0;
+        }
+        s->store = 0;
+        s->sz = 4;
+        s->ra = (uint8_t)ra;
+        s->rv = (uint8_t)v;
+        s->n = 1;
+        s->vec = 3;
+        s->eip = em->eip;
+        s->k = (uint8_t)em->k;
+        return;
+    }
+    vperm(0, v, v, VSWAP);
+    rlwinm(12, ra, 22, 10, 29);
+    lwzx(11, RPT, 12);
+    or_(0, 11, ra);
+    andi_(0, 0, 3);                         /* PT_SLOW, PT_CODE, and 4-byte align */
+    s->br = em->p;
+    E(0);
+    add(12, 11, ra);
+    clr32(12);
+    stvewx(0, 0, 12);
+    s->back = em->p;
+    s->store = 1;
+    s->sz = 4;
+    s->ra = (uint8_t)ra;
+    s->rv = 0;
+    s->n = 1;
+    s->vec = 4;
     s->ram = 0;
     s->eip = em->eip;
     s->k = (uint8_t)em->k;
@@ -1318,16 +1643,51 @@ static int ea(Em *em, const Op *o, int rt)
     return rt;
 }
 
+static int mc_simple(const Op *o)
+{
+    return o->mod != 3 && o->base >= 0 && o->index < 0 && !o->seg;
+}
+static void mc_on_store(Em *em, const Op *o, int sz)
+{
+    int i;
+    if (!mc_simple(o)) { mc_kill_all(em); return; }
+    for (i = 0; i < 2; i++) {
+        if (!em->gmc[i].valid) continue;
+        if (em->gmc[i].base != o->base) { em->gmc[i].valid = 0; continue; }
+        {
+            int32_t d = (int32_t)(o->disp - em->gmc[i].disp);
+            if (!(d >= 4 || d + sz <= 0)) em->gmc[i].valid = 0;
+        }
+    }
+    for (i = 0; i < 3; i++) {
+        if (!em->fmc[i].valid) continue;
+        if (em->fmc[i].base != o->base) { em->fmc[i].valid = 0; continue; }
+        {
+            int32_t d = (int32_t)(o->disp - em->fmc[i].disp);
+            if (!(d >= 4 || d + sz <= 0)) em->fmc[i].valid = 0;
+        }
+    }
+}
+
 static int rd_rm(Em *em, const Op *o, int sz, int t, int ear)
 {
     if (o->mod == 3) return getreg(em, o->rm, sz, t);
+    if (sz == 4 && mc_simple(o)) {
+        int r = mc_gpr_find(em, o->base, o->disp);
+        if (r >= 0) return r;
+    }
     load(sz, t, ear);
     return t;
 }
 static void wr_rm(Em *em, const Op *o, int sz, int v, int ear)
 {
     if (o->mod == 3) setreg(em, o->rm, sz, v);
-    else store(sz, v, ear);
+    else {
+        store(sz, v, ear);
+        mc_on_store(em, o, sz);
+        if (sz == 4 && mc_simple(o))
+            mc_gpr_put(em, o->base, o->disp, v);
+    }
 }
 
 static void flags_call(Em *em)
@@ -1674,7 +2034,7 @@ static void vbad_in(Em *em, int x)
 {
     vand(4, x, VABS);
     vcmpgtuw(5, VTHR, 4);       /* below the threshold */
-    vcmpequw(6, 4, 13);         /* zero */
+    vcmpequw(6, 4, 10);         /* zero */
     vandc(5, 5, 6);
     vand(6, x, VINF);
     vcmpequw(6, 6, VINF);       /* exponent all ones */
@@ -1698,14 +2058,13 @@ static int emit_sse_vmx(Em *em, const Op *o, int ear)
     int op = o->sub, r = o->reg, d = VXR(o->reg), src;
     if (o->dir) return 0;               /* F3: the scalar forms */
     switch (op) {
-    case 0x10: case 0x28:               /* MOVUPS / MOVAPS load */
+    case 0x10: case 0x28:               /* MOVUPS / MOVAPS load: try aligned RAM fast path for both */
         if (o->mod == 3) vor(d, VXR(o->rm), VXR(o->rm));
-        else mem_vec(em, 0, d, ear);
+        else mem_vec(em, 0, d, ear, 1);
         return 1;
     case 0x11: case 0x29: case 0x2B:    /* the stores */
         if (o->mod == 3) { vor(VXR(o->rm), d, d); return 1; }
-        vor(0, d, d);
-        mem_vec(em, 1, 0, ear);
+        mem_vec(em, 1, d, ear, op != 0x11);
         return 1;
     case 0x12: case 0x16:               /* MOVHLPS / MOVLHPS (the half loads: X86 memory) */
         if (o->mod != 3) return 0;
@@ -1720,7 +2079,7 @@ static int emit_sse_vmx(Em *em, const Op *o, int ear)
     }
     if (op == 0x57 && o->mod == 3 && o->rm == r) { vxor(d, d, d); return 1; }
     if (o->mod == 3) src = VXR(o->rm);
-    else { mem_vec(em, 0, 7, ear); src = 7; }   /* first: a slow path keeps no volatile VRs */
+    else { mem_vec(em, 0, 7, ear, 1); src = 7; }   /* first: a slow path keeps no volatile VRs */
     switch (op) {
     case 0x14: vmrghw(d, d, src); return 1;     /* d0 s0 d1 s1 */
     case 0x15: vmrglw(d, d, src); return 1;     /* d2 s2 d3 s3 */
@@ -1733,37 +2092,29 @@ static int emit_sse_vmx(Em *em, const Op *o, int ear)
     }
     /* ADDPS SUBPS MULPS */
     if (FAST_FP) {
-        /* Microsoft's level: VMX as is, a NaN lane to the interpreter */
-        if (op == 0x58) vaddfp(8, d, src);
-        else if (op == 0x5C) vsubfp(8, d, src);
-        else {
-            vspltisw(6, -1);
-            vslw(6, 6, 6);
-            vmaddfp(8, d, src, 6);
-        }
-        vcmpeqfp_(9, 8, 8);
-        bail_if(em, BO_F, 24);
-        vor(d, 8, 8);
+        /* VMX directly, no per-op CR6 stall */
+        if (op == 0x58) vaddfp(d, d, src);
+        else if (op == 0x5C) vsubfp(d, d, src);
+        else vmaddfp(d, d, src, VNEG0);
         return 1;
     }
     lwz(0, OFF(mxcsr), RC);
     andi_(0, 0, 0x6000);
     bail_if(em, BO_F, CR_EQ);
-    vxor(13, 13, 13);
+    vxor(10, 10, 10);
     vxor(9, 9, 9);
     vbad_in(em, d);
     vbad_in(em, src);
     if (op == 0x58) vaddfp(8, d, src);
     else if (op == 0x5C) vsubfp(8, d, src);
     else {
-        vspltisw(6, -1);
-        vslw(6, 6, 6);                  /* -0.0: a * c + -0 is the product, a zero signed right */
+        vnor(6, VABS, VABS);                    /* -0.0: a * c + -0 is the product, a zero signed right */
         vmaddfp(8, d, src, 6);
     }
     vand(6, 8, VINF);
     vcmpequw(6, 6, VINF);               /* overflow */
     vor(9, 9, 6);
-    vcmpequw_(9, 9, 13);
+    vcmpequw_(9, 9, 10);
     bail_if(em, BO_F, 24);              /* CR6: not every lane clear */
     vor(d, 8, 8);
     return 1;
@@ -2212,11 +2563,19 @@ static void emit_mmx(Em *em, const Op *o, int ear)
         }
         if (emit_mmx_lanes(em, o, d))
             return;
+        if (s_gen_fv > 0) {
+            int k;
+            for (k = 0; k < 8; k++) { li(12, VSPILL + 16 * k); stvx(XVF + k, 1, 12); }
+        }
         limm(em, 4, (uint32_t)op | (uint32_t)d << 8 | (uint32_t)o->reg << 12 | (o->imm & 0xFF) << 16);
         mr(5, T5);
         mr(6, T6);
         mr(3, RC);
         call_helper(em, H_MMX);                     /* temporaries are dead between instructions */
+        if (s_gen_fv > 0) {
+            int k;
+            for (k = 0; k < 8; k++) { li(12, VSPILL + 16 * k); lvx(XVF + k, 1, 12); }
+        }
         return;
     }
     switch (op) {
@@ -2285,7 +2644,36 @@ static void emit_mmx(Em *em, const Op *o, int ear)
 #define XINF 23                 /* f23: +infinity */
 #define XZERO 24                /* f24: 0 */
 
-static int x87_flush_words(const struct XC *x) { return x->rot ? 32 : 0; }
+static int x87_flush_words(const struct XC *x)
+{
+    return (x->rot ? 32 : 0) + ((x->xb_clr || x->xb_set) ? 6 : 0);
+}
+
+static void x87_bits_upd(struct XC *xc, uint32_t clr, uint32_t set)
+{
+    xc->xb_clr |= clr | set;
+    xc->xb_set = (xc->xb_set & ~clr) | set;
+}
+/* apply pending XBITS (r15) updates without modifying x */
+static void x87_emit_bits(Em *em, const struct XC *x)
+{
+    uint32_t clr = x->xb_clr & ~x->xb_set;
+    uint32_t set = x->xb_set;
+    if (clr) {
+        limm(em, 0, clr);
+        andc(XBITS, XBITS, 0);
+    }
+    if (set & 0xFFFFu)
+        ori(XBITS, XBITS, (int)(set & 0xFFFFu));
+    if (set >> 16)
+        oris(XBITS, XBITS, (int)(set >> 16));
+}
+static void x87_sync_bits(Em *em)
+{
+    if (!em->xc.xb_clr && !em->xc.xb_set) return;
+    x87_emit_bits(em, &em->xc);
+    em->xc.xb_clr = em->xc.xb_set = 0;
+}
 
 /* r_out = the byte at bit 0 of r_in rotated right by rot within 8 bits */
 static void x87_rotr8(Em *em, int rd, int rs, int rot)
@@ -2294,20 +2682,27 @@ static void x87_rotr8(Em *em, int rd, int rs, int rot)
     rlwimi(rd, rd, 8, 16, 23);
     rlwinm(rd, rd, 32 - rot, 24, 31);
 }
-/* the code that turns the stack back to rot 0 (x87_norm); x unchanged */
+/* the code that flushes pending XBITS and turns the stack back to rot 0; x unchanged */
 static void x87_flush(Em *em, const struct XC *x)
 {
     int rot = x->rot, start, k, g, len;
+    x87_emit_bits(em, x);
     if (!rot) return;
-    /* f14 + k = f14 + ((k + rot) & 7): cycles of the permutation, through f13 */
+    /* f14/v12 + k = + ((k + rot) & 7): cycles of the permutation */
     for (g = rot, len = 8; g; ) { int t = len % g; len = g; g = t; }   /* len = gcd(rot, 8) */
     for (start = 0; start < len; start++) {
-        fmr(13, XF + start);
+        if (s_gen_fv > 0) vor(11, XVF + start, XVF + start);
+        else fmr(13, XF + start);
         k = start;
         for (;;) {
             int next = (k + rot) & 7;
-            if (next == start) { fmr(XF + k, 13); break; }
-            fmr(XF + k, XF + next);
+            if (next == start) {
+                if (s_gen_fv > 0) vor(XVF + k, 11, 11);
+                else fmr(XF + k, 13);
+                break;
+            }
+            if (s_gen_fv > 0) vor(XVF + k, XVF + next, XVF + next);
+            else fmr(XF + k, XF + next);
             k = next;
         }
     }
@@ -2328,13 +2723,17 @@ static uint8_t rotr8c(unsigned m, int r) { m &= 0xFF; return (uint8_t)((m >> r |
 static void x87_norm(Em *em)
 {
     int r = em->xc.rot;
-    if (!r) return;
+    if (!r && !em->xc.xb_clr && !em->xc.xb_set) return;
     x87_flush(em, &em->xc);
-    em->xc.full = rotr8c(em->xc.full, r);
-    em->xc.empty = rotr8c(em->xc.empty, r);
-    em->xc.sgl = rotr8c(em->xc.sgl, r);
-    em->xc.rot = 0;
+    if (r) {
+        em->xc.full = rotr8c(em->xc.full, r);
+        em->xc.empty = rotr8c(em->xc.empty, r);
+        em->xc.sgl = rotr8c(em->xc.sgl, r);
+        em->xc.rot = 0;
+    }
+    em->xc.xb_clr = em->xc.xb_set = 0;
     em->xsnap.rot = 0;          /* the same state: a later bail in this instruction needs no turn */
+    em->xsnap.xb_clr = em->xsnap.xb_set = 0;
     em->xsnap.full = em->xc.full;
     em->xsnap.empty = em->xc.empty;
     em->xsnap.sgl = em->xc.sgl;
@@ -2348,7 +2747,16 @@ static void x87_load_all(Em *em)
         addi(11, XTOP, k);
         rlwinm(11, 11, 3, 26, 28);
         addi(11, 11, OFF(st));
-        lfdx(XF + k, RC, 11);
+        if (s_gen_fv > 0) {
+            lfdx(0, RC, 11);
+            frsp(0, 0);
+            stfs(0, FSCR, 1);
+            li(11, FSCR);
+            lvewx(XVF + k, 1, 11);
+            vspltw(XVF + k, XVF + k, 0);
+        } else {
+            lfdx(XF + k, RC, 11);
+        }
     }
     /* by position: (bits | bits << 8) >> TOP */
     lbz(11, OFF(fempty), RC);
@@ -2366,10 +2774,15 @@ static void x87_store_all(Em *em)
 {
     int k;
     for (k = 0; k < 8; k++) {
+        if (s_gen_fv > 0) {
+            li(11, FSCR);
+            stvewx(XVF + k, 1, 11);
+            lfs(0, FSCR, 1);
+        }
         addi(11, XTOP, k);
         rlwinm(11, 11, 3, 26, 28);
         addi(11, 11, OFF(st));
-        stfdx(XF + k, RC, 11);
+        stfdx(s_gen_fv > 0 ? 0 : XF + k, RC, 11);
     }
     /* physical: ((bits | bits << 8) << TOP) >> 8 */
     rlwinm(11, XBITS, 0, 24, 31);
@@ -2385,79 +2798,69 @@ static void x87_store_all(Em *em)
     stw(XTOP, OFF(fpu_top), RC);
 }
 /* an MMX instruction: TOP 0 and every register valid (EMMS: all empty).
- * TOP already 0 (MMX code runs that way): the bits only. */
+ * TOP already 0 (MMX code runs that way): the bits only, once per block. */
 static void x87_mmx(Em *em, int emms)
 {
-    uint32_t *br;
-    x87_norm(em);
     if (emms) {
+        x87_norm(em);
         ori(XBITS, XBITS, 0xFF);
         em->xc.empty = 0xFF;
         em->xc.full = 0;
         em->xc.sgl = 0;
+        em->xc.mmx = 0;
         return;
     }
+    if (em->xc.mmx)
+        return;
+    x87_norm(em);
     cmpwi(XTOP, 0);
-    br = em->p;
-    E(0);
-    x87_store_all(em);
-    li(0, 0);
-    stw(0, OFF(fpu_top), RC);
-    x87_load_all(em);
-    patch_bc(br, BO_T, CR_EQ, em->p);
+    bc_skip1(em, BO_T, CR_EQ);
+    bl_to(em, s_mmx_top0);
     rlwinm(XBITS, XBITS, 0, 16, 23);    /* all valid; the exact-fild bits stay */
     em->xc.full = 0xFF;
     em->xc.empty = 0;
     em->xc.sgl = 0;
+    em->xc.mmx = 1;
     em->xsnap = em->xc;
 }
-/* ST(k) into fr; empty: the interpreter */
-static void x87_get(Em *em, int k, int fr)
+/* check ST(k) is non-empty and return its physical slot (FPR XF + s) */
+static int x87_slot(Em *em, int k)
 {
     int s = (em->xc.rot + k) & 7;
     unsigned b = 1u << s;
     if (em->xc.empty & b) {
         bail_if(em, 20, 0);             /* emptied in this block: always the interpreter */
-        return;
+        return s;
     }
     if (!(em->xc.full & b)) {
         andi_(0, XBITS, b);
         bail_if(em, BO_F, CR_EQ);
         em->xc.full |= (uint8_t)b;
     }
-    fmr(fr, XF + s);
-    em->fsrc[fr] = (int8_t)s;
-    if (em->xc.sgl & b) em->fs |= (uint8_t)(1u << fr);
-    else em->fs &= (uint8_t)~(1u << fr);
+    return s;
 }
-/* ST(k) = fr: full, and no longer an exact fild m64 */
-static void x87_set(Em *em, int k, int fr)
+/* mark slot for ST(k) full, not exact-fild, and update single bit lazily */
+static void x87_mark_set(Em *em, int k, int is_sgl)
 {
     int s = (em->xc.rot + k) & 7;
-    fmr(XF + s, fr);
-    li(0, 0);
-    ori(0, 0, (1u << s) | (1u << (8 + s)));
-    if (!(em->fs >> fr & 1)) oris(0, 0, 1u << s);
-    andc(XBITS, XBITS, 0);
-    if (em->fs >> fr & 1) oris(XBITS, XBITS, 1u << s);
+    uint32_t clr = (1u << s) | (1u << (8 + s)) | (is_sgl ? 0u : (1u << (16 + s)));
+    uint32_t set = is_sgl ? (1u << (16 + s)) : 0u;
+    x87_bits_upd(&em->xc, clr, set);
     em->xc.full |= (uint8_t)(1u << s);
     em->xc.empty &= (uint8_t)~(1u << s);
-    if (em->fs >> fr & 1) em->xc.sgl |= (uint8_t)(1u << s);
+    em->xc.mmx = 0;
+    if (is_sgl) em->xc.sgl |= (uint8_t)(1u << s);
     else em->xc.sgl &= (uint8_t)~(1u << s);
-}
-static void x87_push(Em *em, int fr)
-{
-    em->xc.rot = (uint8_t)((em->xc.rot - 1) & 7);
-    x87_set(em, 0, fr);
 }
 /* the value stays (and goes back to X86): MMX reads a popped register's bits */
 static void x87_pop(Em *em)
 {
     int s = em->xc.rot;
-    ori(XBITS, XBITS, 1u << s);
+    x87_bits_upd(&em->xc, 0, 1u << s);
     em->xc.empty |= (uint8_t)(1u << s);
     em->xc.full &= (uint8_t)~(1u << s);
     em->xc.sgl &= (uint8_t)~(1u << s);
+    em->xc.mmx = 0;
     em->xc.rot = (uint8_t)((em->xc.rot + 1) & 7);
 }
 /* once a block (FLDCW ends one): the fast path needs round-to-nearest, and
@@ -2467,7 +2870,10 @@ static void x87_pop(Em *em)
 static void x87_begin(Em *em)
 {
     lhz(0, OFF(fcw), RC);
-    if (em->xsingle) {
+    if (s_gen_fv > 0) {
+        andi_(0, 0, 0x0C00);            /* FV mode: round-to-nearest only */
+        bail_if(em, BO_F, CR_EQ);
+    } else if (em->xsingle) {
         andi_(0, 0, 0x0F00);
         bail_if(em, BO_F, CR_EQ);
     } else {
@@ -2503,13 +2909,13 @@ unsigned jit_bench_flags;
  * (em->fs): nothing. A stack register: r15's single bit for its slot, an
  * integer test, and the float check only when that is clear (which then
  * sets it). */
-static void x87_single_op(Em *em, int fr)
+static void x87_single_op_r(Em *em, int fr, int s, int known_sgl)
 {
     uint32_t *br = NULL;
-    int s = em->fsrc[fr];
-    if (em->fs >> fr & 1) return;
-    if (FAST_FP) return;
+    if (known_sgl || FAST_FP || (jit_bench_flags & JIT_BENCH_NO_OPCHK)) return;
     if (s >= 0) {
+        if ((em->xc.xb_clr >> (16 + s)) & 1u)
+            x87_sync_bits(em);
         andis_(0, XBITS, 1u << s);
         br = em->p;
         E(0);
@@ -2540,37 +2946,36 @@ static void x87_naninf64(Em *em, int r)
     cmplw(11, 12);
     bail_if(em, BO_F, CR_LT);
 }
-static void x87_arith(Em *em, int op)
+/* dst = fa op fb; returns 1 if result is guaranteed single, 0 otherwise */
+static int x87_arith_r(Em *em, int op, int dst, int fa, int fb, int sa, int sb, int sgl_a, int sgl_b)
 {
-    int a = 1, b = 2;
-    if (jit_bench_flags & JIT_BENCH_NO_OPCHK) em->fs |= 6;
-    em->fsrc[0] = -1;                   /* the result is no stack register's */
-    uint32_t *br;
-    if (op == 5 || op == 7) { a = 2; b = 1; op--; }
+    if (op == 5 || op == 7) {
+        int t = fa; fa = fb; fb = t;
+        t = sa; sa = sb; sb = t;
+        t = sgl_a; sgl_a = sgl_b; sgl_b = t;
+        op--;
+    }
     if (!em->xsingle) {
         /* no operand checks: a NaN operand makes a NaN result, which bails
          * before anything is written (a compare-and-branch apiece is ~30
          * cycles on the Xenon) */
-        if (op == 0) fadd(0, a, b);
-        else if (op == 1) fmul(0, a, b);
-        else if (op == 4) fsub(0, a, b);
-        else fdiv(0, a, b);
-        x87_not_nan(em, 0);
-        em->fs &= (uint8_t)~1u;
-        return;
+        if (op == 0) fadd(dst, fa, fb);
+        else if (op == 1) fmul(dst, fa, fb);
+        else if (op == 4) fsub(dst, fa, fb);
+        else fdiv(dst, fa, fb);
+        x87_not_nan(em, dst);
+        return 0;
     }
-    x87_single_op(em, a);
-    x87_single_op(em, b);
-    if (op == 0) fadds(0, a, b);
-    else if (op == 1) fmuls(0, a, b);
-    else if (op == 4) fsubs(0, a, b);
-    else fdivs(0, a, b);
-    /* 2^-126 <= |f0| < infinity (a NaN fails the second); a sum of zero is
-     * exact, a product or quotient may have underflowed. The compares go to
-     * three CR fields and one branch: on the Xenon a branch on a float
-     * compare costs ~30 cycles, the compares a few. */
-    if ((jit_bench_flags & JIT_BENCH_NO_RESCHK) || FAST_FP) { em->fs |= 1; return; }
-    fabs_(3, 0);
+    x87_single_op_r(em, fa, sa, sgl_a);
+    x87_single_op_r(em, fb, sb, sgl_b);
+    if (op == 0) fadds(dst, fa, fb);
+    else if (op == 1) fmuls(dst, fa, fb);
+    else if (op == 4) fsubs(dst, fa, fb);
+    else fdivs(dst, fa, fb);
+    /* 2^-126 <= |dst| < infinity (a NaN fails the second); a sum of zero is
+     * exact, a product or quotient may have underflowed. */
+    if ((jit_bench_flags & JIT_BENCH_NO_RESCHK) || FAST_FP) return 1;
+    fabs_(3, dst);
     fcmpu_cr(1, 3, XMIN);
     fcmpu_cr(0, 3, XINF);
     if (op == 0 || op == 4) {
@@ -2579,26 +2984,245 @@ static void x87_arith(Em *em, int op)
     }
     crorc(0, 4, 0);                     /* ... or not below infinity */
     bail_if(em, BO_T, CR_LT);
-    em->fs |= 1;
+    return 1;
+}
+
+/* FV mode (X87_VMX): x87 stack splatted in v12-v19 as single precision.
+ * Zero GPR/FSCR load-hit-store stalls on m32 loads/stores and FILD m32. */
+static void x87_arith_fv(Em *em, int op, int dst, int va, int vb)
+{
+    int neg0 = s_gen_ffp > 0 ? VNEG0 : 6;
+    if (op == 5 || op == 7) { int t = va; va = vb; vb = t; op--; }
+    if (op == 0) {
+        vaddfp(dst, va, vb);
+    } else if (op == 1) {
+        if (neg0 == 6) vnor(6, VABS, VABS);
+        vmaddfp(dst, va, vb, neg0);
+    } else if (op == 4) {
+        vsubfp(dst, va, vb);
+    } else {                            /* fdiv: vrefp + NR + residual, fallback for /0 */
+        vrefp(2, vb);                   /* y0 ~= 1/b */
+        vspltisw(3, 1);
+        vcfsx(3, 3, 0);                 /* 1.0f */
+        vnmsubfp(4, vb, 2, 3);          /* 1.0 - b*y0 */
+        vmaddfp(3, 2, 4, 2);            /* y1 = y0 + y0*(1 - b*y0) */
+        if (neg0 == 6) vnor(6, VABS, VABS);
+        vmaddfp(5, va, 3, neg0);        /* q0 = a * y1 */
+        vnmsubfp(4, 5, vb, va);         /* r = a - q0*b */
+        vmaddfp(7, 4, 3, 5);            /* q1 = q0 + r*y1 */
+        vmaddfp(2, va, 2, neg0);        /* raw a * vrefp(b) for b==0 -> +-Inf */
+        vcmpeqfp(6, 7, 7);              /* all-1s if q1 is not NaN */
+        vsel(dst, 2, 7, 6);
+    }
+}
+
+static void emit_x87_fv(Em *em, const Op *o, int ear)
+{
+    static const int dmap[8] = { 0, 1, 2, 3, 5, 4, 7, 6 };
+    int esc = o->sub, reg = o->reg, i = o->rm;
+    if (!em->xc.fcw)
+        x87_begin(em);
+    if (o->mod != 3) {
+        switch (esc) {
+        case 0xD8: case 0xDC: {                 /* ST0 = ST0 op m32/m64 */
+            int s0, vb = 1;
+            if (esc == 0xD8) {
+                int hit = mc_simple(o) ? mc_fv_find(em, o->base, o->disp) : -1;
+                if (hit >= 0) {
+                    vb = hit;
+                } else {
+                    mem_fv(em, 0, 1, ear);
+                    if (mc_simple(o)) mc_fv_put(em, o->base, o->disp, 1);
+                }
+            } else {
+                load(4, T4, ear);
+                addi(T3, ear, 4);
+                load(4, T5, T3);
+                stw(T5, FSCR, 1);
+                stw(T4, FSCR + 4, 1);
+                lfd(2, FSCR, 1);
+                frsp(2, 2);
+                stfs(2, FSCR, 1);
+                li(11, FSCR);
+                lvewx(1, 1, 11);
+                vspltw(1, 1, 0);
+            }
+            s0 = x87_slot(em, 0);
+            x87_arith_fv(em, reg, XVF + s0, XVF + s0, vb);
+            x87_mark_set(em, 0, 1);
+            return;
+        }
+        case 0xD9: case 0xDD: {
+            int s0;
+            if (reg == 0) {                     /* FLD m32 / m64 */
+                int ns = (em->xc.rot - 1) & 7;
+                if (esc == 0xD9) {
+                    int hit = mc_simple(o) ? mc_fv_find(em, o->base, o->disp) : -1;
+                    if (hit >= 0) {
+                        vor(XVF + ns, hit, hit);
+                    } else {
+                        mem_fv(em, 0, XVF + ns, ear);
+                        if (mc_simple(o)) mc_fv_put(em, o->base, o->disp, XVF + ns);
+                    }
+                } else {
+                    load(4, T4, ear);
+                    addi(T3, ear, 4);
+                    load(4, T5, T3);
+                    stw(T5, FSCR, 1);
+                    stw(T4, FSCR + 4, 1);
+                    lfd(0, FSCR, 1);
+                    frsp(0, 0);
+                    stfs(0, FSCR, 1);
+                    li(11, FSCR);
+                    lvewx(XVF + ns, 1, 11);
+                    vspltw(XVF + ns, XVF + ns, 0);
+                }
+                em->xc.rot = (uint8_t)ns;
+                x87_mark_set(em, 0, 1);
+                return;
+            }
+            s0 = x87_slot(em, 0);               /* FST(P) m32 / m64 */
+            if (esc == 0xD9) {
+                mem_fv(em, 1, XVF + s0, ear);
+                mc_on_store(em, o, 4);
+                if (mc_simple(o)) mc_fv_put(em, o->base, o->disp, XVF + s0);
+            } else {
+                li(11, FSCR);
+                stvewx(XVF + s0, 1, 11);
+                lfs(0, FSCR, 1);
+                stfd(0, FSCR, 1);
+                lwz(T5, FSCR, 1);
+                lwz(T4, FSCR + 4, 1);
+                store(4, T4, ear);
+                addi(T3, ear, 4);
+                store(4, T5, T3);
+                mc_on_store(em, o, 8);
+            }
+            if (reg == 3) x87_pop(em);
+            return;
+        }
+        case 0xDF: {                            /* FISTP m64 */
+            int s0 = x87_slot(em, 0);
+            li(11, FSCR);
+            stvewx(XVF + s0, 1, 11);
+            lfs(0, FSCR, 1);
+            fctiw(1, 0);
+            stfd(1, FSCR, 1);
+            lwz(T4, FSCR + 4, 1);
+            addis(11, T4, -0x8000);
+            addi(11, 11, 1);
+            cmplwi(11, 1);
+            bail_if(em, BO_F, CR_GT);
+            srawi(T5, T4, 31);
+            store(4, T4, ear);
+            addi(T3, ear, 4);
+            store(4, T5, T3);
+            mc_on_store(em, o, 8);
+            x87_pop(em);
+            return;
+        }
+        default: {                              /* DB: FILD m32, FIST(P) m32 */
+            int s0;
+            if (reg == 0) {
+                int ns = (em->xc.rot - 1) & 7;
+                mem_fv(em, 0, XVF + ns, ear);
+                vcfsx(XVF + ns, XVF + ns, 0);
+                em->xc.rot = (uint8_t)ns;
+                x87_mark_set(em, 0, 1);
+                return;
+            }
+            s0 = x87_slot(em, 0);
+            li(11, FSCR);
+            stvewx(XVF + s0, 1, 11);
+            lfs(0, FSCR, 1);
+            fctiw(1, 0);
+            stfd(1, FSCR, 1);
+            lwz(T4, FSCR + 4, 1);
+            lis(0, 0x7FFF);
+            ori(0, 0, 0xFFFF);
+            cmpw(T4, 0);
+            bail_if(em, BO_T, CR_EQ);
+            store(4, T4, ear);
+            mc_on_store(em, o, 4);
+            if (reg == 3) x87_pop(em);
+            return;
+        }
+        }
+    }
+    switch (esc) {
+    case 0xD8: {                                /* ST0 = ST0 op ST(i) */
+        int s0 = x87_slot(em, 0), si = x87_slot(em, i);
+        x87_arith_fv(em, reg, XVF + s0, XVF + s0, XVF + si);
+        x87_mark_set(em, 0, 1);
+        return;
+    }
+    case 0xDC: case 0xDE: {                     /* ST(i) = ST(i) op ST0 (and pop) */
+        int si = x87_slot(em, i), s0 = x87_slot(em, 0);
+        x87_arith_fv(em, dmap[reg], XVF + si, XVF + si, XVF + s0);
+        x87_mark_set(em, i, 1);
+        if (esc == 0xDE) x87_pop(em);
+        return;
+    }
+    case 0xDD: {                                /* FST / FSTP ST(i) */
+        int s0 = x87_slot(em, 0);
+        if (i != 0) {
+            int si = (em->xc.rot + i) & 7;
+            vor(XVF + si, XVF + s0, XVF + s0);
+            x87_mark_set(em, i, 1);
+        } else {
+            x87_bits_upd(&em->xc, 1u << (8 + s0), 0);
+        }
+        if (reg == 3) x87_pop(em);
+        return;
+    }
+    default:                                    /* D9 */
+        if (reg == 0) {                         /* FLD ST(i) */
+            int si = x87_slot(em, i);
+            int ns = (em->xc.rot - 1) & 7;
+            vor(XVF + ns, XVF + si, XVF + si);
+            em->xc.rot = (uint8_t)ns;
+            x87_mark_set(em, 0, 1);
+        } else if (reg == 1) {                  /* FXCH */
+            int s0 = x87_slot(em, 0), si = x87_slot(em, i);
+            if (i != 0) {
+                vor(0, XVF + s0, XVF + s0);
+                vor(XVF + s0, XVF + si, XVF + si);
+                vor(XVF + si, 0, 0);
+            }
+            x87_mark_set(em, 0, 1);
+            x87_mark_set(em, i, 1);
+        } else if (reg == 4) {                  /* FCHS / FABS */
+            int s0 = x87_slot(em, 0);
+            if (i == 0) { vnor(0, VABS, VABS); vxor(XVF + s0, XVF + s0, 0); }
+            else vand(XVF + s0, XVF + s0, VABS);
+            x87_mark_set(em, 0, 1);
+        } else {                                /* FLD1 / FLDZ */
+            int ns = (em->xc.rot - 1) & 7;
+            if (i == 0) { vspltisw(XVF + ns, 1); vcfsx(XVF + ns, XVF + ns, 0); }
+            else vxor(XVF + ns, XVF + ns, XVF + ns);
+            em->xc.rot = (uint8_t)ns;
+            x87_mark_set(em, 0, 1);
+        }
+        return;
+    }
 }
 
 static void emit_x87(Em *em, const Op *o, int ear)
 {
     static const int dmap[8] = { 0, 1, 2, 3, 5, 4, 7, 6 };   /* DC/DE register forms: ST(i) = ST(i) op ST(0) */
     int esc = o->sub, reg = o->reg, i = o->rm;
-    em->fs = 0;
-    memset(em->fsrc, -1, sizeof em->fsrc);
+    if (s_gen_fv > 0) { emit_x87_fv(em, o, ear); return; }
     if (!em->xc.fcw)
         x87_begin(em);
     if (o->mod != 3) {
         switch (esc) {
-        case 0xD8: case 0xDC:                   /* ST0 = ST0 op m32/m64: the operand first (a slow path's call keeps no FPRs) */
+        case 0xD8: case 0xDC: {                 /* ST0 = ST0 op m32/m64: the operand first (a slow path's call keeps no FPRs) */
+            int s0, dst, res_sgl;
             if (esc == 0xD8) {
                 load(4, T4, ear);
                 x87_nan32(em, T4);
                 stw(T4, FSCR, 1);
                 lfs(2, FSCR, 1);
-                em->fs |= 4;
             } else {
                 load(4, T4, ear);
                 addi(T3, ear, 4);
@@ -2607,18 +3231,22 @@ static void emit_x87(Em *em, const Op *o, int ear)
                 stw(T4, FSCR + 4, 1);
                 lfd(2, FSCR, 1);
             }
-            x87_get(em, 0, 1);
-            x87_arith(em, reg);
-            x87_set(em, 0, 0);
+            s0 = x87_slot(em, 0);
+            dst = FAST_FP ? XF + s0 : 0;
+            res_sgl = x87_arith_r(em, reg, dst, XF + s0, 2, s0, -1, (em->xc.sgl >> s0) & 1, esc == 0xD8);
+            if (dst != XF + s0) fmr(XF + s0, dst);
+            x87_mark_set(em, 0, res_sgl);
             return;
-        case 0xD9: case 0xDD:
+        }
+        case 0xD9: case 0xDD: {
+            int s0;
             if (reg == 0) {                     /* FLD m32 / m64: a NaN is quieted -- the interpreter */
+                int ns = (em->xc.rot - 1) & 7;
                 if (esc == 0xD9) {
                     load(4, T4, ear);
                     x87_nan32(em, T4);
                     stw(T4, FSCR, 1);
-                    lfs(0, FSCR, 1);
-                    em->fs |= 1;
+                    lfs(XF + ns, FSCR, 1);
                 } else {
                     load(4, T4, ear);
                     addi(T3, ear, 4);
@@ -2626,32 +3254,39 @@ static void emit_x87(Em *em, const Op *o, int ear)
                     x87_naninf64(em, T5);
                     stw(T5, FSCR, 1);
                     stw(T4, FSCR + 4, 1);
-                    lfd(0, FSCR, 1);
+                    lfd(XF + ns, FSCR, 1);
                 }
-                x87_push(em, 0);
+                em->xc.rot = (uint8_t)ns;
+                x87_mark_set(em, 0, esc == 0xD9);
                 return;
             }
-            x87_get(em, 0, 0);                  /* FST(P) m32 / m64: a NaN is the interpreter's */
+            s0 = x87_slot(em, 0);               /* FST(P) m32 / m64: a NaN is the interpreter's */
             if (esc == 0xD9) {
-                if (em->fs & 1) fmr(1, 0); else frsp(1, 0);
-                stfs(1, FSCR, 1);
+                int sgl0 = (em->xc.sgl >> s0) & 1;
+                if (sgl0) {
+                    stfs(XF + s0, FSCR, 1);
+                } else {
+                    frsp(1, XF + s0);
+                    stfs(1, FSCR, 1);
+                }
                 lwz(T4, FSCR, 1);
-                if (!(em->fs & 1)) x87_nan32(em, T4);
+                if (!sgl0) x87_nan32(em, T4);
                 store(4, T4, ear);
             } else {
-                stfd(0, FSCR, 1);
+                stfd(XF + s0, FSCR, 1);
                 lwz(T5, FSCR, 1);
                 lwz(T4, FSCR + 4, 1);
-                if (!(em->fs & 1)) x87_naninf64(em, T5);
+                if (!((em->xc.sgl >> s0) & 1)) x87_naninf64(em, T5);
                 store(4, T4, ear);
                 addi(T3, ear, 4);
                 store(4, T5, T3);
             }
             if (reg == 3) x87_pop(em);
             return;
+        }
         case 0xDF: {                            /* FISTP m64, of what fits 32 bits (there an exact fild m64 value is ST0 itself) */
-            x87_get(em, 0, 0);
-            fctiw(1, 0);                        /* to nearest, as RC is; NaN and too big: an end value */
+            int s0 = x87_slot(em, 0);
+            fctiw(1, XF + s0);                  /* to nearest, as RC is; NaN and too big: an end value */
             stfd(1, FSCR, 1);
             lwz(T4, FSCR + 4, 1);
             addis(11, T4, -0x8000);             /* 0x80000000 and 0x7FFFFFFF: the interpreter */
@@ -2665,8 +3300,10 @@ static void emit_x87(Em *em, const Op *o, int ear)
             x87_pop(em);
             return;
         }
-        default:                                /* DB: FILD m32, FIST(P) m32 */
+        default: {                              /* DB: FILD m32, FIST(P) m32 */
+            int s0;
             if (reg == 0) {
+                int ns = (em->xc.rot - 1) & 7;
                 load(4, T4, ear);
                 xoris(T5, T4, 0x8000);
                 lis(0, 0x4330);
@@ -2675,12 +3312,13 @@ static void emit_x87(Em *em, const Op *o, int ear)
                 lfd(1, X87K(4), 11);            /* 2^52 + 2^31 */
                 stw(T5, FSCR + 4, 1);
                 lfd(0, FSCR, 1);
-                fsub(0, 0, 1);                  /* exact */
-                x87_push(em, 0);
+                fsub(XF + ns, 0, 1);            /* exact */
+                em->xc.rot = (uint8_t)ns;
+                x87_mark_set(em, 0, 0);
                 return;
             }
-            x87_get(em, 0, 0);
-            fctiw(1, 0);                        /* to nearest, as RC is */
+            s0 = x87_slot(em, 0);
+            fctiw(1, XF + s0);                  /* to nearest, as RC is */
             stfd(1, FSCR, 1);
             lwz(T4, FSCR + 4, 1);
             lis(0, 0x7FFF);
@@ -2691,44 +3329,68 @@ static void emit_x87(Em *em, const Op *o, int ear)
             if (reg == 3) x87_pop(em);
             return;
         }
+        }
     }
     switch (esc) {
-    case 0xD8:                                  /* ST0 = ST0 op ST(i) */
-        x87_get(em, 0, 1);
-        x87_get(em, i, 2);
-        x87_arith(em, reg);
-        x87_set(em, 0, 0);
+    case 0xD8: {                                /* ST0 = ST0 op ST(i) */
+        int s0 = x87_slot(em, 0), si = x87_slot(em, i);
+        int dst = FAST_FP ? XF + s0 : 0;
+        int res_sgl = x87_arith_r(em, reg, dst, XF + s0, XF + si, s0, si, (em->xc.sgl >> s0) & 1, (em->xc.sgl >> si) & 1);
+        if (dst != XF + s0) fmr(XF + s0, dst);
+        x87_mark_set(em, 0, res_sgl);
         return;
-    case 0xDC: case 0xDE:                       /* ST(i) = ST(i) op ST0 (and pop) */
-        x87_get(em, i, 1);
-        x87_get(em, 0, 2);
-        x87_arith(em, dmap[reg]);
-        x87_set(em, i, 0);
+    }
+    case 0xDC: case 0xDE: {                     /* ST(i) = ST(i) op ST0 (and pop) */
+        int si = x87_slot(em, i), s0 = x87_slot(em, 0);
+        int dst = FAST_FP ? XF + si : 0;
+        int res_sgl = x87_arith_r(em, dmap[reg], dst, XF + si, XF + s0, si, s0, (em->xc.sgl >> si) & 1, (em->xc.sgl >> s0) & 1);
+        if (dst != XF + si) fmr(XF + si, dst);
+        x87_mark_set(em, i, res_sgl);
         if (esc == 0xDE) x87_pop(em);
         return;
-    case 0xDD:                                  /* FST / FSTP ST(i) */
-        x87_get(em, 0, 0);
-        x87_set(em, i, 0);
+    }
+    case 0xDD: {                                /* FST / FSTP ST(i) */
+        int s0 = x87_slot(em, 0);
+        int sgl0 = (em->xc.sgl >> s0) & 1;
+        if (i != 0) {
+            int si = (em->xc.rot + i) & 7;
+            fmr(XF + si, XF + s0);
+            x87_mark_set(em, i, sgl0);
+        } else {
+            x87_bits_upd(&em->xc, 1u << (8 + s0), 0);   /* FST(P) ST(0): no longer exact-fild */
+        }
         if (reg == 3) x87_pop(em);
         return;
+    }
     default:                                    /* D9 */
         if (reg == 0) {                         /* FLD ST(i) */
-            x87_get(em, i, 0);
-            x87_push(em, 0);
+            int si = x87_slot(em, i);
+            int sgl_i = (em->xc.sgl >> si) & 1;
+            int ns = (em->xc.rot - 1) & 7;
+            fmr(XF + ns, XF + si);
+            em->xc.rot = (uint8_t)ns;
+            x87_mark_set(em, 0, sgl_i);
         } else if (reg == 1) {                  /* FXCH */
-            x87_get(em, 0, 0);
-            x87_get(em, i, 1);
-            x87_set(em, 0, 1);
-            x87_set(em, i, 0);
+            int s0 = x87_slot(em, 0), si = x87_slot(em, i);
+            int sgl0 = (em->xc.sgl >> s0) & 1, sgli = (em->xc.sgl >> si) & 1;
+            if (i != 0) {
+                fmr(0, XF + s0);
+                fmr(XF + s0, XF + si);
+                fmr(XF + si, 0);
+            }
+            x87_mark_set(em, 0, sgli);
+            x87_mark_set(em, i, sgl0);
         } else if (reg == 4) {                  /* FCHS / FABS */
-            x87_get(em, 0, 0);
-            if (i == 0) fneg(0, 0); else fabs_(0, 0);
-            x87_set(em, 0, 0);
+            int s0 = x87_slot(em, 0);
+            int sgl0 = (em->xc.sgl >> s0) & 1;
+            if (i == 0) fneg(XF + s0, XF + s0); else fabs_(XF + s0, XF + s0);
+            x87_mark_set(em, 0, sgl0);
         } else {                                /* FLD1 / FLDZ */
+            int ns = (em->xc.rot - 1) & 7;
             limm(em, 11, (uint32_t)(uintptr_t)s_x87k);
-            lfd(0, i == 0 ? X87K(3) : X87K(2), 11);
-            em->fs |= 1;
-            x87_push(em, 0);
+            lfd(XF + ns, i == 0 ? X87K(3) : X87K(2), 11);
+            em->xc.rot = (uint8_t)ns;
+            x87_mark_set(em, 0, 1);
         }
         return;
     }
@@ -2839,7 +3501,10 @@ static void emit_op(Em *em, const Op *o)
     case K_MOV:
         if (o->dir == 1) {
             if (o->mod != 3 && sz == 4) {
-                load(4, RG(o->reg), ear);
+                int hit = mc_simple(o) ? mc_gpr_find(em, o->base, o->disp) : -1;
+                if (hit >= 0) mr(RG(o->reg), hit);
+                else load(4, RG(o->reg), ear);
+                mc_kill_reg(em, o->reg);
             } else {
                 d = rd_rm(em, o, sz, T0, ear);
                 setreg(em, o->reg, sz, d);
@@ -2848,6 +3513,7 @@ static void emit_op(Em *em, const Op *o)
             wr_rm(em, o, sz, getreg(em, o->reg, sz, T0), ear);
         } else if (o->mod == 3 && sz == 4) {
             limm(em, RG(o->rm), o->imm);
+            mc_kill_reg(em, o->rm);
         } else {
             limm(em, T0, o->imm);
             wr_rm(em, o, sz, T0, ear);
@@ -2855,6 +3521,7 @@ static void emit_op(Em *em, const Op *o)
         break;
     case K_LEA:
         mr(RG(o->reg), ea(em, o, T0));
+        mc_kill_reg(em, o->reg);
         break;
     case K_INCDEC:
         d = rd_rm(em, o, sz, T0, ear);
@@ -3054,11 +3721,27 @@ static void emit_op(Em *em, const Op *o)
     case K_CALL:
         limm(em, T0, o->next);
         push_val(em, T0);
-        go(em, o->target);
+        if (!s_debug && em->nex < 15) {
+            mtctr(T0);                      /* leaf-return predictor: K_RET matches CTR and blrs here */
+            limm(em, 3, o->target);
+            em->ex_site[em->nex] = em->p;
+            em->ex_eip[em->nex++] = o->target;
+            bl_to(em, s_next);
+            li(0, 0);
+            mtctr(0);                       /* clear CTR so recursion cannot match stale LR */
+            go(em, o->next);
+        } else {
+            go(em, o->target);
+        }
         break;
     case K_RET:
         load(4, 3, ESP);
         addimm(em, ESP, ESP, 4 + o->imm);
+        if (!s_debug) {
+            mfctr(11);
+            cmplw(3, 11);
+            beqlr();                        /* fast leaf return via hardware PPC link stack */
+        }
         b_to(em, s_next);
         break;
     case K_JMPI:
@@ -3125,6 +3808,17 @@ static void emit_op(Em *em, const Op *o)
         break;
     }
     }
+    switch (o->k) {
+    case K_ALU: case K_TEST: case K_MOV: case K_LEA: case K_INCDEC: case K_NOT:
+    case K_NEG: case K_SHIFT: case K_SHIFTCL: case K_MOVX: case K_NOP:
+        break;
+    case K_X87:
+        if (s_gen_fv <= 0 && o->mod != 3) mc_kill_all(em);
+        break;
+    default:
+        mc_kill_all(em);
+        break;
+    }
 }
 
 #define MAX_OPS 48
@@ -3175,6 +3869,7 @@ static void ram_check(const Guest *g)
     s_ram_ok = 0;
     if (!p) return;
     base = p - 0x10000u;
+    if ((uintptr_t)base & 15) return;
     for (m = 0; m < 64; m++) {
         uint32_t lo = m ? m << 20 : 0x10000u, hi = (m << 20) + 0xFFFFFu;
         if (guest_ptr(g, lo, 1) != base + lo || guest_ptr(g, hi, 1) != base + hi)
@@ -3225,9 +3920,18 @@ again:
     em->xst = 0;
     em->nbl = 0;
     em->nex = 0;
+    mc_kill_all(em);
+    em->mc_tick = 0;
     em->p = start = s_cur;
     em->n = n;
     em->kind = S_UNKNOWN;
+    {
+        int hi = hook_find(eip);
+        if (hi >= 0) {
+            li(4, hi);
+            bl_to(em, s_hook);
+        }
+    }
     if (n) {
         uint32_t *br;
         cmpwi(RBUD, n);
@@ -3302,6 +4006,8 @@ static void gen_shared(void)
     Em *em = &s_em;
     int r, i;
     uint32_t *miss_br;
+    s_gen_fv = !!X87_VMX;
+    s_gen_ffp = !!FAST_FP;
     em->p = s_pool;
 
     /* int entry(X86 *c, uint32_t eip, JitShared hash *) */
@@ -3323,18 +4029,23 @@ static void gen_shared(void)
     lfd(XMIN, X87K(0), 11);
     lfd(XINF, X87K(1), 11);
     lfd(XZERO, X87K(2), 11);
-    /* emit_sse_vmx's constants, for the whole run */
+    /* emit_sse_vmx / X87_VMX constants, for the whole run */
     vspltisw(VABS, -1);
     vspltisw(0, 1);
     vsrw(VABS, VABS, 0);        /* 0x7FFFFFFF */
-    vspltisw(VINF, -1);
-    vspltisw(0, -8);
-    vslw(VINF, VINF, 0);
-    vspltisw(0, 1);
-    vsrw(VINF, VINF, 0);        /* 0x7F800000 */
-    vspltisw(VTHR, 1);
-    vspltisw(0, -3);
-    vslw(VTHR, VTHR, 0);        /* 0x20000000: 2^-63 */
+    if (s_gen_ffp > 0) {
+        vnor(VNEG0, VABS, VABS);/* 0x80000000 (-0.0f) */
+        vspltisb(V3, 3);        /* {3,3,...,3} for mem_fv byte-swap */
+    } else {
+        vspltisw(VINF, -1);
+        vspltisw(0, -8);
+        vslw(VINF, VINF, 0);
+        vspltisw(0, 1);
+        vsrw(VINF, VINF, 0);    /* 0x7F800000 */
+        vspltisw(VTHR, 1);
+        vspltisw(0, -3);
+        vslw(VTHR, VTHR, 0);    /* 0x20000000: 2^-63 */
+    }
     li(11, 0);
     lvsl(VSWAP, 0, 11);         /* 0 1 2 ... 15 */
     vspltisb(0, 3);
@@ -3347,6 +4058,8 @@ static void gen_shared(void)
     lwz(LA, OFF(lf_a), RC);
     lwz(LB, OFF(lf_b), RC);
     lwz(LR, OFF(lf_res), RC);
+    li(0, 0);
+    mtctr(0);                   /* clear leaf-return predictor */
     mr(3, 4);
 
     /* dispatch: r3 = eip */
@@ -3389,7 +4102,70 @@ static void gen_shared(void)
     addi(1, 1, FRAME);
     blr();
 
+    /* MMX entry when XTOP != 0: store x87 stack, reset fpu_top = 0, reload */
+    s_mmx_top0 = em->p;
+    x87_store_all(em);
+    li(0, 0);
+    mtctr(0);                   /* LR was clobbered by bl s_mmx_top0 */
+    stw(0, OFF(fpu_top), RC);
+    x87_load_all(em);
+    blr();
+
+    /* Shared cold spill/unspill around C helper calls (keeps blocks small) */
+    s_spill = em->p;
+    li(0, 0);
+    mtctr(0);                   /* LR was clobbered by bl s_spill */
+    for (r = 3; r <= 10; r++) stw(r, SPILL + 4 * (r - 3), 1);
+    if (s_gen_fv > 0) {
+        for (r = 0; r < 3; r++) { li(12, VSPILL + 16 * r); stvx(8 + r, 1, 12); }
+        for (r = 0; r < 8; r++) { li(12, VSPILL + 48 + 16 * r); stvx(XVF + r, 1, 12); }
+    }
+    blr();
+
+    s_unspill = em->p;
+    for (r = 3; r <= 10; r++) lwz(r, SPILL + 4 * (r - 3), 1);
+    if (s_gen_fv > 0) {
+        for (r = 0; r < 3; r++) { li(12, VSPILL + 16 * r); lvx(8 + r, 1, 12); }
+        for (r = 0; r < 8; r++) { li(12, VSPILL + 48 + 16 * r); lvx(XVF + r, 1, 12); }
+    }
+    blr();
+
     s_next = s_debug ? s_miss : s_dispatch;
+
+    /* Shared native hook trampoline: r4 = hook index, LR = fallback translated block */
+    {
+        uint32_t *br_fb, *br_bud;
+        s_hook = em->p;
+        mflr(0);
+        stw(0, SPILL + 0, 1);
+        li(0, 0);
+        mtctr(0);                   /* LR was clobbered by bl s_hook */
+        for (i = 0; i < 8; i++) stw(RG(i), OFF(r) + 4 * i, RC);
+        if (s_gen_fv > 0) {
+            for (r = 0; r < 8; r++) { li(12, VSPILL + 48 + 16 * r); stvx(XVF + r, 1, 12); }
+        }
+        mr(3, RC);
+        call_helper(em, H_HOOK);
+        if (s_gen_fv > 0) {
+            for (r = 0; r < 8; r++) { li(12, VSPILL + 48 + 16 * r); lvx(XVF + r, 1, 12); }
+        }
+        cmpwi(3, 0);
+        br_fb = em->p; E(0);
+        for (i = 0; i < 8; i++) lwz(RG(i), OFF(r) + 4 * i, RC);
+        lwz(3, OFF(eip), RC);
+        addi(RBUD, RBUD, -1);
+        cmpwi(RBUD, 0);
+        br_bud = em->p; E(0);
+        b_to(em, s_next);
+        patch_bc(br_bud, BO_F, CR_GT, em->p);
+        li(4, EXIT_BUDGET);
+        b_to(em, s_exit);
+        patch_bc(br_fb, BO_T, CR_EQ, em->p);
+        lwz(0, SPILL + 0, 1);
+        mtlr(0);
+        blr();
+    }
+
     s_code0 = em->p;
     flush_code(s_pool, (size_t)(em->p - s_pool) * 4);
 }
@@ -3399,6 +4175,8 @@ static void gen_shared(void)
 void jit_flush(void)
 {
     uint32_t i;
+    if (s_gen_fv != !!X87_VMX || s_gen_ffp != !!FAST_FP)
+        gen_shared();
     for (i = 0; i < (1u << 16); i++) {
         s_sh->hash[i].eip = 0xFFFFFFFFu;
         s_sh->hash[i].code = (uint32_t)(uintptr_t)s_miss;
@@ -3413,7 +4191,7 @@ void jit_flush(void)
     g_jit_stats.flushes++;
 }
 
-static void invalidate_page(uint32_t page)
+static void invalidate_page_ex(uint32_t page, int smc)
 {
     uint32_t i, lo = page << 12, hi = lo + 0x1000;
     for (i = 0; i < s_nblocks; i++) {
@@ -3436,8 +4214,46 @@ static void invalidate_page(uint32_t page)
             b->start = b->end = 0;
         }
     }
+    if (smc) {
+        for (i = 0; i < s_nhooks; i++)
+            if (s_hooks[i].eip >= lo && s_hooks[i].eip < hi)
+                s_hooks[i].fn = NULL;
+    }
     s_pt[page] &= ~PT_CODE;
     g_jit_stats.smc++;
+}
+static void invalidate_page(uint32_t page) { invalidate_page_ex(page, 1); }
+
+void jit_hook_clear(void)
+{
+    s_nhooks = 0;
+    if (s_pool)
+        jit_flush();
+}
+
+int jit_hook_add(uint32_t eip, JitHookFn fn, void *user)
+{
+    uint32_t i;
+    if (!eip || !fn)
+        return -1;
+    for (i = 0; i < s_nhooks; i++) {
+        if (s_hooks[i].eip == eip) {
+            s_hooks[i].fn = fn;
+            s_hooks[i].user = user;
+            if (s_pt && (s_pt[eip >> 12] & PT_CODE))
+                invalidate_page_ex(eip >> 12, 0);
+            return (int)i;
+        }
+    }
+    if (s_nhooks >= MAX_HOOKS)
+        return -1;
+    i = s_nhooks++;
+    s_hooks[i].eip = eip;
+    s_hooks[i].fn = fn;
+    s_hooks[i].user = user;
+    if (s_pt && (s_pt[eip >> 12] & PT_CODE))
+        invalidate_page_ex(eip >> 12, 0);
+    return (int)i;
 }
 
 void jit_invalidate(uint32_t va, uint32_t len)
@@ -3478,7 +4294,10 @@ void jit_test_forget(uint32_t va, uint32_t len)
 /* the test harness: translate one block, report where its code went and the x86 it covers */
 uint32_t jit_test_xlate(X86 *c, uint32_t eip, uint32_t **code, uint32_t *end)
 {
-    uint32_t *before = s_cur;
+    uint32_t *before;
+    if (s_gen_fv != !!X87_VMX || s_gen_ffp != !!FAST_FP)
+        jit_flush();
+    before = s_cur;
     translate(c, eip);
     *code = before;
     *end = s_blocks[s_nblocks - 1].end;
@@ -3508,6 +4327,7 @@ int jit_init(void *pool, size_t bytes)
     s_sh->helper[2] = (uint32_t)(uintptr_t)h_flags;
     s_sh->helper[3] = (uint32_t)(uintptr_t)h_step;
     s_sh->helper[4] = (uint32_t)(uintptr_t)h_mmx;
+    s_sh->helper[5] = (uint32_t)(uintptr_t)h_hook;
     s_sh->pt = (uint32_t)(uintptr_t)s_pt;
     s_pool = (uint32_t *)pool;
     s_pool_end = s_pool + bytes / 4;
@@ -3651,7 +4471,10 @@ static void ring_add(const X86 *c)
 X86Stop jit_run(X86 *c, uint64_t max_insns)
 {
     uint64_t left = max_insns;
-    EntryFn entry = (EntryFn)(uintptr_t)s_entry_fn;
+    EntryFn entry;
+    if (s_gen_fv != !!X87_VMX || s_gen_ffp != !!FAST_FP)
+        jit_flush();
+    entry = (EntryFn)(uintptr_t)s_entry_fn;
     if ((uintptr_t)c->xmm & 15) {       /* the entry's lvx would quietly read the wrong bytes */
         fprintf(stderr, "[jit] X86 at %p: xmm not 16-aligned\n", (void *)c);
         abort();
