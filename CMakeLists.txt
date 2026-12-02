@@ -7,6 +7,11 @@ project(xbeloader C)
 # builds only the interpreter loader, in the guest-address-table model.
 if(XSDK)
     set(XBOXRECOMP_GUEST_TABLE ON CACHE BOOL "" FORCE)
+elseif(WIN32)
+    # Windows x64 (cmake/build-windows.sh, clang-cl): only the interpreter
+    # loader, in the guest-address-table model -- the host CPU path needs
+    # Linux (an LDT segment for FS, fsgsbase, signal wrapping).
+    set(XBOXRECOMP_GUEST_TABLE ON CACHE BOOL "" FORCE)
 elseif(NOT (CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64"))
     message(FATAL_ERROR "xbeloader runs Xbox code on the host CPU: Linux x86-64 only")
 endif()
@@ -14,11 +19,14 @@ endif()
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
 add_compile_definitions(WIN32_LEAN_AND_MEAN NOMINMAX)
+if(WIN32)
+    add_compile_definitions(_CRT_SECURE_NO_WARNINGS _CRT_NONSTDC_NO_WARNINGS)
+endif()
 
 # The guest owns the low 4 GB of the address space, so the host binary must
 # be position independent and load above it: everything is built -fPIE and
 # linked -pie, the runtime libraries included.
-if(NOT XSDK)
+if(NOT XSDK AND NOT WIN32)
     set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 endif()
 
@@ -62,6 +70,9 @@ else()
 endif()
 if(XSDK)
     target_compile_options(xb_interp_core PRIVATE -O2 -ffp-contract=off -fno-fast-math)
+elseif(WIN32)
+    # clang-cl: SSE2 is the x64 baseline; no contraction, as above.
+    target_compile_options(xb_interp_core PRIVATE /O2 -ffp-contract=off -fno-fast-math)
 else()
     target_compile_options(xb_interp_core PRIVATE -O2 -g -msse2 -mfpmath=sse
         -ffp-contract=off -fno-fast-math)
@@ -71,7 +82,14 @@ add_executable(xbeloader-interp src/main.c src/interp_cpu.c)
 target_link_libraries(xbeloader-interp PRIVATE xb_interp_core xboxrecomp)
 if(XSDK)
     # the x86 -> PowerPC JIT (xbox360/jit), tested on the PC under qemu-ppc
-    target_sources(xbeloader-interp PRIVATE ${XB360_CORE_DIR}/../jit/jit.c)
+    target_sources(xbeloader-interp PRIVATE
+        ${XB360_CORE_DIR}/../jit/jit.c
+        ${XB360_CORE_DIR}/../jit/xdk_hooks.c)
+    # The native hooks stand in for x86 float code: no fused multiply-adds, as
+    # in the interpreter, or FFT/DCT results round differently on the console
+    # (25 fmadds without this; bit-exact vs the x86 with it, tmp/overnight/hookcheck).
+    set_source_files_properties(${XB360_CORE_DIR}/../jit/xdk_hooks.c PROPERTIES
+        COMPILE_OPTIONS "-ffp-contract=off;-fno-fast-math")
     target_include_directories(xbeloader-interp PRIVATE ${XB360_CORE_DIR}/../jit)
 endif()
 target_include_directories(xbeloader-interp PRIVATE
@@ -80,17 +98,24 @@ target_include_directories(xbeloader-interp PRIVATE
     ${XBOXRECOMP_DIR}/src
     ${XBOXRECOMP_DIR}/src/kernel
 )
-target_compile_options(xbeloader-interp PRIVATE -O2 -g)
+if(WIN32)
+    target_compile_options(xbeloader-interp PRIVATE /O2 /Z7)
+else()
+    target_compile_options(xbeloader-interp PRIVATE -O2 -g)
+endif()
 if(XSDK)
     # The 360's executable: an xsdk ELF, packed as a XEX.
     set_target_properties(xbeloader-interp PROPERTIES OUTPUT_NAME xeloader SUFFIX ".elf")
     xsdk_add_xex(xbeloader-interp NAME "xeloader")
+elseif(WIN32)
+    # The Windows build is the only loader there; called xbeloader.exe.
+    set_target_properties(xbeloader-interp PROPERTIES OUTPUT_NAME xbeloader)
 else()
     target_link_options(xbeloader-interp PRIVATE -pie)
 endif()
 set_target_properties(xbeloader-interp PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_SOURCE_DIR}/bin")
-if(XBOXRECOMP_GUEST_TABLE AND NOT XSDK)
+if(XBOXRECOMP_GUEST_TABLE AND NOT XSDK AND NOT WIN32)
     # The table-model build that tests the 360's memory layout on the PC.
     set_target_properties(xbeloader-interp PROPERTIES OUTPUT_NAME xbeloader-interp-table)
 endif()

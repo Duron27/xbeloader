@@ -15,6 +15,14 @@
  */
 #define _GNU_SOURCE
 #include "../../xboxrecomp/src/net/nvnet.h"
+#ifdef _WIN32
+#include "platform/win_shim/win_posix.h"   /* pthread, setenv, ... over Win32 */
+#include <signal.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#else
 #include <pthread.h>
 #include <signal.h>
 #include <stdint.h>
@@ -23,11 +31,18 @@
 #include <string.h>
 #include <ucontext.h>
 #include <unistd.h>
+#endif
 
 #include "kernel.h"
 #include "xbox_va.h"
 #include "xbox_memory_layout.h"
 #include "native_cpu.h"
+#include "xiso.h"
+#ifdef XBOXRECOMP_HAS_XISO
+#include <fcntl.h>
+#include <strings.h>
+#include <sys/stat.h>
+#endif
 
 extern RECOMP_TLS uint32_t g_eax, g_ecx, g_edx, g_esp;
 extern RECOMP_TLS uint32_t g_ebx, g_esi, g_edi;
@@ -47,6 +62,7 @@ extern MCPXAPUState *mcpx_apu_init_standalone(uint8_t *ram_ptr);
 extern MCPXAPUState *g_apu_state;
 #ifdef XBOXRECOMP_HAS_VULKAN
 extern int nv2a_vk_register(void);
+extern void nv2a_vk_display_stop(void);
 #endif
 
 static const char *s_xbe_path;
@@ -61,6 +77,18 @@ static int s_have_fence;
 
 static int load_file(const char *path, void **data, size_t *size)
 {
+#ifdef XBOXRECOMP_HAS_XISO
+    /* Through the disc-image layer: the XBE may be inside an .iso. */
+    unsigned char *buf;
+    if (xf_load(path, &buf, size) != 0)
+        return 0;
+    if (!*size) {
+        free(buf);
+        return 0;
+    }
+    *data = buf;
+    return 1;
+#else
     FILE *f = fopen(path, "rb");
     long n;
     if (!f)
@@ -77,6 +105,7 @@ static int load_file(const char *path, void **data, size_t *size)
     fclose(f);
     *size = (size_t)n;
     return 1;
+#endif
 }
 
 /* The entry point, decoded with whichever key lands it inside the image. */
@@ -99,7 +128,7 @@ static uint32_t xbe_entry(const uint8_t *x, size_t n)
 
 /* ── Faults ──────────────────────────────────────────────── */
 
-#if !defined(__XSDK__)
+#if !defined(__XSDK__) && !defined(_WIN32)
 static sigset_t g_term_set;
 
 static void *term_waiter(void *arg)
@@ -187,6 +216,27 @@ static void install_handlers(void)
     sigaction(SIGFPE, &sa, NULL);
     sigaction(SIGTRAP, &sa, NULL);
 }
+#elif defined(_WIN32)
+/* Windows: the interpreter, with direct MMIO, so nothing traps. A crash is
+ * reported by an unhandled-exception filter, then the process ends. */
+static LONG WINAPI on_crash(EXCEPTION_POINTERS *ep)
+{
+    static volatile LONG reported;
+    if (InterlockedExchange(&reported, 1) == 0) {
+        fprintf(stderr, "[CRASH] exception 0x%08lX in host code at %p (address %p); guest esp 0x%08X\n",
+                (unsigned long)ep->ExceptionRecord->ExceptionCode,
+                ep->ExceptionRecord->ExceptionAddress,
+                ep->ExceptionRecord->NumberParameters > 1
+                    ? (void *)ep->ExceptionRecord->ExceptionInformation[1] : NULL,
+                g_esp);
+        fflush(stderr);
+    }
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+static void install_handlers(void) { SetUnhandledExceptionFilter(on_crash); }
+/* xbox_MemoryLayoutSetNative sets it; on POSIX hosts win32_compat.c owns it
+ * (executable file views for native code), which Windows does not build. */
+int g_w32_map_exec;
 #else
 /* Xbox 360 (xsdk): no POSIX signals. Guest code runs in the interpreter
  * with direct MMIO, so nothing traps; a crash is the console's. */
@@ -233,6 +283,24 @@ static int load_game_env_file(const char *dir, const char *pattern)
 
 static void load_game_env(const char *game_dir)
 {
+#ifdef XBOXRECOMP_HAS_XISO
+    /* A disc image: <dir>/<name>.xbeloader.env beside Name.iso, else the
+     * xbeloader.env of the folder holding it (as ../ is for an extract's
+     * game/ folder). */
+    if (xiso_owns(game_dir)) {
+        char stem[4096], *dot, *slash;
+        snprintf(stem, sizeof stem, "%s", game_dir);
+        dot = strrchr(stem, '.');
+        slash = strrchr(stem, '/');
+        if (dot && (!slash || dot > slash))
+            *dot = 0;
+        if (!load_game_env_file(stem, "%s.xbeloader.env") && slash) {
+            snprintf(stem, sizeof stem, "%.*s", (int)(strrchr(game_dir, '/') - game_dir), game_dir);
+            load_game_env_file(stem, "%s/xbeloader.env");
+        }
+        return;
+    }
+#endif
     if (!load_game_env_file(game_dir, "%s/xbeloader.env"))
         load_game_env_file(game_dir, "%s/../xbeloader.env");
 }
@@ -255,15 +323,28 @@ static void load_global_env(void)
  * 0x120, 56 bytes each with the name's address at +20. */
 static int xbe_has_section(const char *path, const char *want)
 {
-    FILE *f = fopen(path, "rb");
     uint8_t hdr[0x1000];
     size_t got;
     uint32_t base, n, at, i;
     int found = 0;
+#ifdef XBOXRECOMP_HAS_XISO
+    {
+        int fd = xf_open(path, O_RDONLY);
+        ssize_t r;
+        if (fd < 0)
+            return 0;
+        r = xf_read(fd, hdr, sizeof hdr);
+        xf_forget(fd);
+        close(fd);
+        got = r > 0 ? (size_t)r : 0;
+    }
+#else
+    FILE *f = fopen(path, "rb");
     if (!f)
         return 0;
     got = fread(hdr, 1, sizeof hdr, f);
     fclose(f);
+#endif
     if (got < 0x124 || memcmp(hdr, "XBEH", 4))
         return 0;
     base = xbox_le32(hdr + 0x104); n = xbox_le32(hdr + 0x11C); at = xbox_le32(hdr + 0x120);
@@ -286,7 +367,7 @@ static int xbe_has_section(const char *path, const char *want)
  * range the layout then cannot reserve ("File exists"). Hold all of it as a
  * PROT_NONE placeholder from the start of main and let it go immediately
  * before the layout maps the guest. */
-#if !defined(__XSDK__)
+#if !defined(__XSDK__) && !defined(_WIN32)
 #include <sys/mman.h>
 #define GUEST_HOLD_LO  0x00010000ull
 #define GUEST_HOLD_HI  0x100000000ull
@@ -310,7 +391,7 @@ static void guest_release(void)
     s_guest_hold = NULL;
 }
 #else
-/* xsdk: no fixed-address mappings to hold; the 360 build uses the
+/* xsdk and Windows: no fixed-address mappings to hold; these builds use the
  * guest-address table (XBOX_GUEST_TABLE). */
 static void guest_hold(void) { }
 static void guest_release(void) { }
@@ -393,9 +474,90 @@ static int loader_main(void)
 
 static void usage(void)
 {
-    fprintf(stderr, "usage: xbeloader <default.xbe> [--game-dir DIR]"
-                    " [--fence DEVICE_PTR_VA,PUT_OFF,GET_PTR_OFF]\n");
+    fprintf(stderr, "usage: xbeloader <default.xbe | game folder | game.iso> [--game-dir DIR|ISO]"
+                    " [--fence DEVICE_PTR_VA,PUT_OFF,GET_PTR_OFF]\n"
+                    "  paths may also be smb://server/share/... or \\\\server\\share\\...\n");
 }
+
+#ifdef XBOXRECOMP_HAS_XISO
+/* An argument that is a disc image, or a path inside one ("x.iso/a.xbe"):
+ * the image is mounted under its real path and *out is the path with that
+ * prefix. 1 when it was, 0 when no part of the path is an image, -1 when
+ * mounting failed. */
+static int mount_image_in(const char *path, char *out, size_t n)
+{
+    char buf[4096], real[4096];
+    size_t len;
+    snprintf(buf, sizeof buf, "%s", path);
+    len = strlen(buf);
+    while (len > 1 && buf[len - 1] == '/')
+        buf[--len] = 0;
+    for (;;) {
+        char *cut;
+        if (xiso_is_image(buf)) {
+            const char *rest = path + strlen(buf);
+            while (*rest == '/') rest++;
+            if (!realpath(buf, real) || xiso_mount(real) != 0) {
+                fprintf(stderr, "xbeloader: cannot mount the disc image %s\n", buf);
+                return -1;
+            }
+            snprintf(out, n, *rest ? "%s/%s" : "%s", real, rest);
+            n = strlen(out);
+            while (n > 1 && out[n - 1] == '/')
+                out[--n] = 0;
+            return 1;
+        }
+        cut = strrchr(buf, '/');
+        if (!cut || cut == buf)
+            return 0;
+        *cut = 0;
+    }
+}
+
+/* Game arguments made host paths: shares resolved (xf_resolve_game_path),
+ * images mounted, and a folder or image given for the XBE taken to mean its
+ * default.xbe (any case). */
+static int prepare_game_paths(void)
+{
+    static char xbe[4096];
+    char tmp[4096];
+    struct stat st;
+
+    if (s_game_dir[0]) {
+        if (xf_resolve_game_path(s_game_dir, tmp, sizeof tmp) != 0)
+            return -1;
+        if (mount_image_in(tmp, s_game_dir, sizeof s_game_dir) < 0)
+            return -1;
+        if (!xiso_owns(s_game_dir))
+            snprintf(s_game_dir, sizeof s_game_dir, "%s", tmp);
+    }
+    if (xf_resolve_game_path(s_xbe_path, tmp, sizeof tmp) != 0)
+        return -1;
+    switch (mount_image_in(tmp, xbe, sizeof xbe)) {
+    case -1: return -1;
+    case 0:  snprintf(xbe, sizeof xbe, "%s", tmp); break;
+    }
+    if (xf_stat(xbe, &st) == 0 && S_ISDIR(st.st_mode)) {
+        XfDir *d = xf_opendir(xbe);
+        struct dirent *e;
+        int found = 0;
+        while (d && (e = xf_readdir(d)) != NULL)
+            if (!strcasecmp(e->d_name, "default.xbe")) {
+                size_t l = strlen(xbe);
+                snprintf(xbe + l, sizeof xbe - l, "/%s", e->d_name);
+                found = 1;
+                break;
+            }
+        xf_closedir(d);
+        if (!found) {
+            fprintf(stderr, "xbeloader: no default.xbe in %s\n", tmp);
+            return -1;
+        }
+    }
+    s_xbe_path = xbe;
+    return 0;
+}
+#endif
 
 /* RECOMP_XBOX_ROOT: one folder holding the whole "console", relative to
  * nothing outside it, so the same tree works on a PC and from a 360's
@@ -472,14 +634,82 @@ static const char *xsdk_read_config(void)
     return s_cfg_xbe[0] ? s_cfg_xbe : NULL;
 }
 
+/* A quick reboot from the previous image (kernel_bridge.c relaunch_xsdk):
+ * XAM's launch data names the XBE to run and carries the launch data page's
+ * non-zero spans. The page goes to a file for RECOMP_LAUNCH_PAGE, as on the
+ * PC; the pad script follows RECOMP_PAD_SCRIPT_NEXT as the PC's exec does. */
+size_t xsdk_launch_data(void *buffer, size_t size_bytes);
+static char s_relaunch_xbe[620];
+
+static const char *xsdk_take_relaunch(void)
+{
+    static uint8_t page[0x1000];
+    uint8_t d[1020];
+    size_t n = xsdk_launch_data(d, sizeof d), o, len;
+    const char *file = "game:\\System\\launch_page.bin";
+    FILE *f;
+
+    if (n > sizeof d)
+        n = sizeof d;
+    if (n < 8 || memcmp(d, "XBLP", 4))
+        return NULL;
+    len = (size_t)d[4] << 8 | d[5];
+    if (6 + len + 2 > n || len >= sizeof s_relaunch_xbe)
+        return NULL;
+    memcpy(s_relaunch_xbe, d + 6, len);
+    s_relaunch_xbe[len] = 0;
+    o = 6 + len;
+    while (o + 2 <= n) {
+        size_t at = (size_t)d[o] << 8 | d[o + 1], sl;
+        if (at == 0xFFFF || o + 4 > n)
+            break;
+        sl = (size_t)d[o + 2] << 8 | d[o + 3];
+        o += 4;
+        if (at + sl > sizeof page || o + sl > n)
+            break;
+        memcpy(page + at, d + o, sl);
+        o += sl;
+    }
+    f = fopen(file, "wb");
+    if (f) {
+        fwrite(page, 1, sizeof page, f);
+        fclose(f);
+        setenv("RECOMP_LAUNCH_PAGE", file, 1);
+    } else {
+        fprintf(stderr, "[xeloader] relaunch: can't write %s; launch page lost\n", file);
+    }
+    {
+        const char *nx = getenv("RECOMP_PAD_SCRIPT_NEXT");
+        if (nx) setenv("RECOMP_PAD_SCRIPT", nx, 1); else unsetenv("RECOMP_PAD_SCRIPT");
+        unsetenv("RECOMP_PAD_SCRIPT_NEXT");
+    }
+    fprintf(stderr, "[xeloader] quick reboot: running %s\n", s_relaunch_xbe);
+    return s_relaunch_xbe;
+}
+
 /* RECOMP_EXIT_AFTER=<seconds>: leave after that long, back to the launcher
  * (Aurora), whose FTP then fetches the log -- for unattended console runs. */
+static void park_on_abort(int sig)
+{
+    (void)sig;
+    for (;;)
+        sleep(1000);
+}
+
 static void *exit_after_thread(void *arg)
 {
     unsigned s = (unsigned)(uintptr_t)arg;
     sleep(s);
     fprintf(stderr, "[xeloader] RECOMP_EXIT_AFTER: %u s up, exiting\n", s);
     fflush(stderr);
+    /* xsdk's _exit closes the presenter, display and GPU under the other
+     * threads' feet: one of them then asserts, and its abort's second _exit
+     * froze the console (2026-12-01). Park any thread that asserts from now
+     * on, and let no frame be presented while this one tears down. */
+    signal(SIGABRT, park_on_abort);
+#ifdef XBOXRECOMP_HAS_VULKAN
+    nv2a_vk_display_stop();
+#endif
     _exit(0);
     return NULL;
 }
@@ -512,8 +742,12 @@ int main(int argc, char **argv)
         }
     }
 #if defined(__XSDK__)
-    if (!s_xbe_path)
-        s_xbe_path = xsdk_read_config();
+    if (!s_xbe_path) {
+        /* The cfg's options apply to every image; its XBE only to the first. */
+        const char *cfg_xbe = xsdk_read_config();
+        const char *next = xsdk_take_relaunch();
+        s_xbe_path = next ? next : cfg_xbe;
+    }
     xsdk_exit_timer();
     /* The extended-VMA window takes host memory up front on the 360 (the
      * table model backs it with one block): 64 MB, not the PC's 190. */
@@ -523,6 +757,10 @@ int main(int argc, char **argv)
         usage();
         return 2;
     }
+#ifdef XBOXRECOMP_HAS_XISO
+    if (prepare_game_paths() != 0)
+        return 2;
+#endif
     /* The game directory defaults to the XBE's own (the disc root). */
     if (!s_game_dir[0]) {
         const char *slash = strrchr(s_xbe_path, '/');

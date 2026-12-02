@@ -25,6 +25,19 @@
 #define _GNU_SOURCE
 #include "native_cpu.h"
 
+#ifdef _WIN32
+#include "platform/win_shim/win_posix.h"   /* pthread, mmap, ... over Win32 */
+#include <setjmp.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#define gettid() ((int)GetCurrentThreadId())
+/* SuspendThread is Win32's own there (the kernel's _WIN32 backend): nothing
+ * to park for. */
+#define w32_SuspendPending() 0
+#define w32_SuspendPark()    ((void)0)
+#else
 #include <pthread.h>
 #include <sched.h>
 #include <setjmp.h>
@@ -39,6 +52,7 @@
 #define gettid() ((int)(uintptr_t)pthread_self())
 #endif
 #include <unistd.h>
+#endif
 
 #include "kernel.h"
 #include "win32_compat.h"
@@ -78,6 +92,7 @@ extern uint32_t xbox_VblankCount(void);
  * holds it for at most INTERP_SLICE instructions. RECOMP_JIT=0: interpreter
  * only. The code pool is the title's .jit section (xsdk's GUIDE.md). */
 #include "jit.h"
+#include "xdk_hooks.h"
 #include <xsdk/jit.h>
 __asm__(".section .jit,\"awx\",@nobits\n.balign 0x10000\n.skip 0x1000000\n.previous\n");
 static int s_jit;
@@ -246,10 +261,14 @@ static void jit_setup(void)
     g_xbox_mem_changed = jit_mem_changed_hook;
     s_jit = 1;
     e = getenv("RECOMP_JIT_FAST_FP");
-    if (e && atoi(e))
+    if (e && atoi(e)) {
         jit_options |= JIT_OPT_FAST_FP;
+        if (atoi(e) >= 2)
+            jit_options |= JIT_OPT_X87_VMX;
+    }
     fprintf(stderr, "[jit] x86 -> PowerPC JIT on: %u KB code pool at %p%s\n", (unsigned)(bytes >> 10), base,
-            (jit_options & JIT_OPT_FAST_FP) ? ", fast FP (RECOMP_JIT_FAST_FP)" : "");
+            (jit_options & JIT_OPT_X87_VMX) ? ", fast FP + VMX x87 (RECOMP_JIT_FAST_FP=2)"
+          : (jit_options & JIT_OPT_FAST_FP) ? ", fast FP (RECOMP_JIT_FAST_FP=1)" : "");
 }
 
 static void stall_where(X86 *c, int where);
@@ -758,11 +777,11 @@ static void stats_slice(InterpThread *t)
     }
 #if defined(__XSDK__)
     if (s_jit)
-        fprintf(stderr, "[jit] %llu blocks, %llu insns translated / %llu interpreted, %llu entries, %llu flushes, %llu code writes, %llu refound\n",
+        fprintf(stderr, "[jit] %llu blocks, %llu insns translated / %llu interpreted, %llu entries, %llu flushes, %llu code writes, %llu refound, %llu hooks\n",
                 (unsigned long long)g_jit_stats.blocks, (unsigned long long)g_jit_stats.insns_jit,
                 (unsigned long long)g_jit_stats.insns_interp, (unsigned long long)g_jit_stats.enters,
                 (unsigned long long)g_jit_stats.flushes, (unsigned long long)g_jit_stats.smc,
-                (unsigned long long)g_jit_stats.refound);
+                (unsigned long long)g_jit_stats.refound, (unsigned long long)g_jit_stats.hooks);
     if (s_jit) {
         jit_lock();
         jit_report(jit_dump_line);
@@ -1032,14 +1051,18 @@ static void jit_bench(void)
     s_bench_cw = 0x023F;                /* double precision: Morrowind's own control word */
     {
         unsigned saved = jit_options;
+        jit_options = 0;
         bench_variant(0, "double precision (the game's)");
-        jit_options = saved | JIT_OPT_FAST_FP;
+        jit_options = JIT_OPT_FAST_FP;
         bench_variant(0, "double, fast FP (MS-level checks)");
+        jit_options = JIT_OPT_FAST_FP | JIT_OPT_X87_VMX;
+        bench_variant(0, "VMX splatted x87 (FV mode)");
+        jit_options = 0;
+        s_bench_cw = 0x007F;
+        bench_variant(0, "single precision");
+        bench_variant(JIT_BENCH_NO_RESCHK | JIT_BENCH_NO_OPCHK, "single, no checks");
         jit_options = saved;
     }
-    s_bench_cw = 0x007F;
-    bench_variant(0, "single precision");
-    bench_variant(JIT_BENCH_NO_RESCHK | JIT_BENCH_NO_OPCHK, "single, no checks");
     bench_lhs();
     bench_fcmp();
     bench_native();
@@ -1176,7 +1199,11 @@ static recomp_func_t tramp_for(uint32_t va)
             uint8_t *p = s_tramp_cur;
             uint64_t target = (uint64_t)(uintptr_t)interp_call;
             s_tramp_cur += TRAMP_SIZE;
+#ifdef _WIN32
+            p[0] = 0xB9; memcpy(p + 1, &va, 4);              /* mov ecx, va (Win64: 1st arg) */
+#else
             p[0] = 0xBF; memcpy(p + 1, &va, 4);              /* mov edi, va */
+#endif
             p[5] = 0xFF; p[6] = 0x25; memset(p + 7, 0, 4);    /* jmp [rip+0] */
             memcpy(p + 11, &target, 8);
             fn = (recomp_func_t)(void *)p;
@@ -1218,7 +1245,7 @@ int native_ctx_is_guest(const void *ucontext)
 
 /* SuspendThread on another thread signals it and waits for the ack; the
  * target parks at its next slice boundary or kernel call (INTERP_SLICE). */
-#if !defined(__XSDK__)
+#if !defined(__XSDK__) && !defined(_WIN32)
 static void suspend_signal(int sig, siginfo_t *si, void *ucv)
 {
     (void)sig; (void)si; (void)ucv;
@@ -1228,7 +1255,7 @@ static void suspend_signal(int sig, siginfo_t *si, void *ucv)
 
 int native_cpu_init(void)
 {
-#if !defined(__XSDK__)
+#if !defined(__XSDK__) && !defined(_WIN32)
     struct sigaction sa;
 #endif
 
@@ -1239,7 +1266,7 @@ int native_cpu_init(void)
     s_guest.mmio_write = g_mmio_wr;
     s_guest.mmio_owns = xbox_MmioOwns;
 
-#if !defined(__XSDK__)
+#if !defined(__XSDK__) && !defined(_WIN32)
     /* A nudge for a thread blocked in a host call; xsdk has no signals, and
      * there a suspended thread parks at its next slice or kernel call. */
     memset(&sa, 0, sizeof sa);
@@ -1252,6 +1279,11 @@ int native_cpu_init(void)
 
 #if defined(__XSDK__)
     jit_setup();
+    if (s_jit) {
+        const char *he = getenv("RECOMP_XDK_HOOKS");
+        if (!he || atoi(he) != 0)
+            xdk_hooks_scan_xbe(&s_guest, jit_hook_add);
+    }
 #endif
     self();
     fprintf(stderr, "[interp] x86 interpreter CPU; kernel window 0x%08X-0x%08X\n",
