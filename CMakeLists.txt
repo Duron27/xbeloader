@@ -8,9 +8,17 @@ project(xbeloader C)
 if(XSDK)
     set(XBOXRECOMP_GUEST_TABLE ON CACHE BOOL "" FORCE)
 elseif(PS4)
-    # PlayStation 4 (OpenOrbis toolchain): interpreter loader in the
-    # guest-address-table model, NV2A Vulkan over PS4-OpenGNM/vulkan-ps4.
-    set(XBOXRECOMP_GUEST_TABLE ON CACHE BOOL "" FORCE)
+    # PlayStation 4 (OpenOrbis toolchain), NV2A Vulkan over
+    # PS4-OpenGNM/vulkan-ps4. Default: interpreter/JIT loader in the
+    # guest-address-table model. XBELOADER_PS4_NATIVE: the title's x86 runs on
+    # the CPU (32-bit selector 0x33) in the flat model, as on Linux; the loader
+    # is a PRX above 4 GB behind a small stub eboot (ps4native/).
+    option(XBELOADER_PS4_NATIVE "PS4: run titles natively (flat model, PRX)" OFF)
+    if(XBELOADER_PS4_NATIVE)
+        set(XBOXRECOMP_GUEST_TABLE OFF CACHE BOOL "" FORCE)
+    else()
+        set(XBOXRECOMP_GUEST_TABLE ON CACHE BOOL "" FORCE)
+    endif()
     set(XBOXRECOMP_BUILD_D3D8 OFF CACHE BOOL "" FORCE)
 elseif(WIN32)
     # Windows x64 (cmake/build-windows.sh, clang-cl): only the interpreter
@@ -37,10 +45,21 @@ endif()
 
 set(XBOXRECOMP_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../xboxrecomp" CACHE PATH
     "Path to the xboxrecomp toolkit root directory")
+if(PS4 AND XBELOADER_PS4_NATIVE)
+    # FreeBSD signal numbers, flags and ucontext under OpenOrbis's musl
+    # headers, for every TU (the runtime's fault handlers included); and PIC,
+    # as all of it links into a PRX.
+    add_compile_options("SHELL:-include ${XBOXRECOMP_DIR}/src/platform/orbis_signal_fix.h")
+    set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+endif()
 add_subdirectory(${XBOXRECOMP_DIR} ${CMAKE_BINARY_DIR}/xboxrecomp)
 
 option(XBOXRECOMP_GUEST_TABLE "Guest memory through the address table (Xbox 360 model)" OFF)
-if(NOT XBOXRECOMP_GUEST_TABLE)
+if(PS4 AND XBELOADER_PS4_NATIVE)
+    # Only the native loader: the interpreter targets below are table-model.
+    add_subdirectory(ps4native)
+    return()
+elseif(NOT XBOXRECOMP_GUEST_TABLE)
 add_executable(xbeloader src/main.c src/native_cpu.c)
 target_link_libraries(xbeloader PRIVATE xboxrecomp)
 target_include_directories(xbeloader PRIVATE
@@ -98,6 +117,14 @@ if(XSDK)
     set_source_files_properties(${XB360_CORE_DIR}/../jit/xdk_hooks.c PROPERTIES
         COMPILE_OPTIONS "-ffp-contract=off;-fno-fast-math")
     target_include_directories(xbeloader-interp PRIVATE ${XB360_CORE_DIR}/../jit)
+elseif(PS4)
+    # x86-32 -> x86-64 JIT (xbox360/jit/jit_x64.c) + shared XDK native hooks
+    target_sources(xbeloader-interp PRIVATE
+        ${XB360_CORE_DIR}/../jit/jit_x64.c
+        ${XB360_CORE_DIR}/../jit/xdk_hooks.c)
+    set_source_files_properties(${XB360_CORE_DIR}/../jit/xdk_hooks.c PROPERTIES
+        COMPILE_OPTIONS "-ffp-contract=off;-fno-fast-math")
+    target_include_directories(xbeloader-interp PRIVATE ${XB360_CORE_DIR}/../jit)
 endif()
 target_include_directories(xbeloader-interp PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src
@@ -131,10 +158,13 @@ set_target_properties(xbeloader-interp PROPERTIES
 if(PS4)
     # The same loader as a library for a front end to link in (Theseus on the
     # PS4 runs games inside its own app): main becomes xbeloader_main.
-    add_library(xbeloader_embed STATIC src/main.c src/interp_cpu.c)
+    add_library(xbeloader_embed STATIC src/main.c src/interp_cpu.c
+        ${XB360_CORE_DIR}/../jit/jit_x64.c
+        ${XB360_CORE_DIR}/../jit/xdk_hooks.c)
     target_compile_definitions(xbeloader_embed PRIVATE main=xbeloader_main XBELOADER_EMBEDDED=1)
     target_include_directories(xbeloader_embed PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/src
+        ${XB360_CORE_DIR}/../jit
         ${XBOXRECOMP_DIR}/include
         ${XBOXRECOMP_DIR}/src
         ${XBOXRECOMP_DIR}/src/kernel

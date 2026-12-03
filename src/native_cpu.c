@@ -9,7 +9,11 @@
 #define _GNU_SOURCE
 #include "native_cpu.h"
 
+#if !defined(__ORBIS__)
 #include <asm/ldt.h>
+#include <sys/prctl.h>
+#include <sys/syscall.h>
+#endif
 #include <errno.h>
 #include <pthread.h>
 #include <signal.h>
@@ -18,11 +22,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
-#include <sys/prctl.h>
 #include <sys/time.h>
 #include <dlfcn.h>
 #include <time.h>
-#include <sys/syscall.h>
 #include <ucontext.h>
 #include <unistd.h>
 
@@ -37,6 +39,22 @@ extern RECOMP_TLS uint32_t g_ebx, g_esi, g_edi, g_ebp;
 extern recomp_func_t recomp_lookup_kernel(uint32_t xbox_va);
 
 #define G32(va) (*(volatile uint32_t *)(uintptr_t)(va))
+
+/* Calls made where libc may not be usable (Linux: a signal handler before
+ * the host fs base is back). The PS4 kernel hands every handler the host's
+ * fs base, so libc is fine there. */
+#if defined(__ORBIS__)
+#define NATIVE_PS4 1
+#define raw_write(fd, b, n)       ((void)write((fd), (b), (n)))
+/* The guest views are mapped read-write-execute already, and an mprotect
+ * there (4 KB-aligned on 16 KB pages) left the page without execute. */
+#define raw_mprotect(a, n, p)     ((void)(a), (void)(n), (void)(p), 0)
+#define raw_monotonic(ts)         clock_gettime(CLOCK_MONOTONIC, (ts))
+#else
+#define raw_write(fd, b, n)       ((void)syscall(SYS_write, (fd), (b), (n)))
+#define raw_mprotect(a, n, p)     syscall(SYS_mprotect, (a), (n), (p))
+#define raw_monotonic(ts)         syscall(SYS_clock_gettime, CLOCK_MONOTONIC, (ts))
+#endif
 
 /* ── Per-thread state ────────────────────────────────────────
  *
@@ -58,7 +76,8 @@ typedef struct NativeThread {
     /* C only from here */
     int      depth;
     void    *altstack;
-    pid_t    tid;           /* owner: a new thread inherits its creator's GS base */
+    long     tid;           /* owner: a new thread inherits its creator's GS base */
+    uint64_t gs_applied;    /* PS4: the TIB the thread's GS base holds */
     uint32_t entry_esp[16]; /* guest esp at each nested native_call (level-1) */
 } NativeThread;
 
@@ -79,6 +98,109 @@ uint16_t g_native_fs_sel;   /* LDT entry 0: flat 4 GB data, base from wrfsbase *
 void native_enter(NativeThread *t);      /* asm */
 extern char native_kgate64[], native_exit64[];
 
+#if defined(NATIVE_PS4)
+/* PS4 (no fsgsbase, no LDT). The title's fs is GDT selector 0x1B, whose
+ * base the kernel loads from the low 32 bits of the thread's GS base when it
+ * switches the thread in (native_apply_tib keeps that the TIB). Back in
+ * 64-bit code the thread state comes from a table by thread id
+ * (native_gate_thread: C that touches no TLS), and host fs is selector 0x13
+ * with its base put back by sysarch(AMD64_SET_FSBASE). r12 is the gates'
+ * scratch: native_enter saved the host's. */
+__asm__(
+    ".text\n"
+    ".globl native_enter\n"
+    ".type native_enter,@function\n"
+    "native_enter:\n"
+    "  push %rbx\n push %rbp\n push %r12\n push %r13\n push %r14\n push %r15\n"
+    "  pushq 0(%rdi)\n"
+    "  mov %rsp, 0(%rdi)\n"
+    "  stmxcsr 60(%rdi)\n"
+    "  fnstcw 68(%rdi)\n"
+    "  mov %rdi, %r11\n"
+    "  jmp native_resume\n"
+
+    "native_resume:\n"
+    "  ldmxcsr 64(%r11)\n"
+    "  fldcw 70(%r11)\n"
+    "  mov $0x3b, %eax\n"
+    "  mov %eax, %ds\n"
+    "  mov %eax, %es\n"
+    /* AMD's sysret sets the SS selector but leaves its hidden attributes
+     * as they were, and FreeBSD does not repair them: SS.B could be 0, and
+     * the title's pushes then went through SP (a write at 0x0000FC10 for
+     * esp 0x00F7FC14). Loading SS from the GDT makes it a 32-bit stack. */
+    "  mov %eax, %ss\n"
+    "  mov $0x1b, %eax\n"
+    "  mov %eax, %fs\n"
+    "  mov 40(%r11), %eax\n"
+    "  sub $16, %rax\n"
+    "  mov 56(%r11), %ecx\n"
+    "  mov %rcx, 0(%rax)\n"
+    "  movq $0x33, 8(%rax)\n"
+    "  mov %rax, %rsp\n"
+    "  mov 24(%r11), %eax\n"
+    "  mov 28(%r11), %ecx\n"
+    "  mov 32(%r11), %edx\n"
+    "  mov 36(%r11), %ebx\n"
+    "  mov 44(%r11), %ebp\n"
+    "  mov 48(%r11), %esi\n"
+    "  mov 52(%r11), %edi\n"
+    "  cld\n"
+    "  lretq\n"
+
+    /* After a far call into 64-bit code: rsp is the guest esp with the far
+     * frame (eip, cs) on top; fs is still the title's. Leaves r11 = r12 = t
+     * with host fs back. */
+    ".macro SAVE_GUEST\n"
+    "  push %rax\n push %rcx\n push %rdx\n push %rsi\n push %rdi\n"
+    "  mov %rsp, %r12\n"
+    "  and $-16, %rsp\n"
+    "  cld\n"
+    "  call native_gate_thread\n"
+    "  mov %r12, %rsp\n"
+    "  mov %rax, %r11\n"
+    "  pop %rdi\n mov %edi, 52(%r11)\n"
+    "  pop %rsi\n mov %esi, 48(%r11)\n"
+    "  pop %rdx\n mov %edx, 32(%r11)\n"
+    "  pop %rcx\n mov %ecx, 28(%r11)\n"
+    "  pop %rax\n mov %eax, 24(%r11)\n"
+    "  mov %ebx, 36(%r11)\n"
+    "  mov %ebp, 44(%r11)\n"
+    "  lea 8(%rsp), %rax\n"
+    "  mov %eax, 40(%r11)\n"
+    "  stmxcsr 64(%r11)\n"
+    "  fnstcw 70(%r11)\n"
+    "  mov $0x13, %eax\n"
+    "  mov %eax, %fs\n"
+    "  mov %r11, %r12\n"
+    "  mov $165, %eax\n"               /* sysarch(AMD64_SET_FSBASE, &t->host_fsbase) */
+    "  mov $129, %edi\n"
+    "  lea 8(%r12), %rsi\n"
+    "  syscall\n"
+    "  mov %r12, %r11\n"
+    "  ldmxcsr 60(%r11)\n"
+    "  fldcw 68(%r11)\n"
+    ".endm\n"
+
+    ".globl native_exit64\n"
+    "native_exit64:\n"
+    "  SAVE_GUEST\n"
+    "  mov 0(%r11), %rsp\n"
+    "  popq 0(%r11)\n"
+    "  pop %r15\n pop %r14\n pop %r13\n pop %r12\n pop %rbp\n pop %rbx\n"
+    "  ret\n"
+
+    ".globl native_kgate64\n"
+    "native_kgate64:\n"
+    "  SAVE_GUEST\n"
+    "  mov 0(%r11), %rsp\n"
+    "  and $-16, %rsp\n"
+    "  mov %r11, %rdi\n"
+    "  call native_kernel_call\n"
+    "  mov %r12, %r11\n"
+    "  jmp native_resume\n"
+);
+#else
 __asm__(
     ".text\n"
     /* native_enter(t): save the host, become the guest described by t. */
@@ -167,6 +289,7 @@ __asm__(
     "  rdgsbase %r11\n"
     "  jmp native_resume\n"
 );
+#endif /* NATIVE_PS4 */
 
 /* clone() copies the GS base, so a host thread the runtime creates after
  * this one entered the guest starts out pointing at its creator's state.
@@ -177,16 +300,83 @@ __asm__(
  * became the main thread's esp, and its DSOUND timer DPC ran on the main
  * thread's live frames). Only the owner's pointer counts. gettid() is a
  * raw syscall, safe in the signal wrapper before the fs base is back. */
+#if defined(NATIVE_PS4)
+/* Thread id -> state, read by the gates before host fs is back: no TLS, no
+ * libc. Entries stay for the process's life (FreeBSD thread ids are not
+ * reused soon); 4096 host threads is far past what a title makes. */
+#define NT_TABLE 4096u
+static struct { volatile long tid; NativeThread *volatile t; } s_nt_table[NT_TABLE];
+static __thread NativeThread *s_nt_self;
+
+static long nt_thread_id(void)
+{
+    long id = 0;
+    xbox_fbsd_syscall3(XBOX_FBSD_SYS_thr_self, (long)&id, 0, 0);
+    return id;
+}
+
+static void nt_register(NativeThread *t)
+{
+    unsigned h = (unsigned)((unsigned long)t->tid * 2654435761u) & (NT_TABLE - 1);
+    for (unsigned n = 0; n < NT_TABLE; n++, h = (h + 1) & (NT_TABLE - 1)) {
+        long cur = s_nt_table[h].tid;
+        if (cur == 0 && __atomic_compare_exchange_n(&s_nt_table[h].tid, &cur, t->tid, 0,
+                                                    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            __atomic_store_n(&s_nt_table[h].t, t, __ATOMIC_RELEASE);
+            return;
+        }
+        if (cur == t->tid) {
+            __atomic_store_n(&s_nt_table[h].t, t, __ATOMIC_RELEASE);
+            return;
+        }
+    }
+    fprintf(stderr, "[native] thread table full\n");
+    abort();
+}
+
+NativeThread *native_gate_thread(void);
+__attribute__((used)) NativeThread *native_gate_thread(void)
+{
+    long id = nt_thread_id();
+    unsigned h = (unsigned)((unsigned long)id * 2654435761u) & (NT_TABLE - 1);
+    for (unsigned n = 0; n < NT_TABLE; n++, h = (h + 1) & (NT_TABLE - 1)) {
+        if (s_nt_table[h].tid == id)
+            return s_nt_table[h].t;
+        if (!s_nt_table[h].tid)
+            break;
+    }
+    __builtin_trap();               /* guest code on a thread never entered */
+}
+
+static NativeThread *nt_get(void)
+{
+    return s_nt_self;
+}
+
+/* Make GDT selector 0x1B the thread's TIB: its GS base, which the kernel
+ * copies into the descriptor only when it switches the thread in -- so
+ * sleep once after a change. */
+static void native_apply_tib(NativeThread *t)
+{
+    uint64_t gs = t->guest_fsbase;
+    if (t->gs_applied == gs)
+        return;
+    xbox_fbsd_syscall3(XBOX_FBSD_SYS_sysarch, XBOX_FBSD_AMD64_SET_GSBASE, (long)&gs, 0);
+    usleep(1);
+    t->gs_applied = gs;
+}
+#else
 static NativeThread *nt_get(void)
 {
     uint64_t gs;
     NativeThread *t;
     __asm__ volatile("rdgsbase %0" : "=r"(gs));
     t = (NativeThread *)(uintptr_t)gs;
-    if (t && t->tid != (pid_t)syscall(SYS_gettid))
+    if (t && t->tid != (long)syscall(SYS_gettid))
         return NULL;
     return t;
 }
+#endif
 
 /* ── Time stamp counter ─────────────────────────────────────
  *
@@ -203,6 +393,9 @@ static NativeThread *nt_get(void)
 
 static int tsc_mode(void)
 {
+#if defined(NATIVE_PS4)
+    return 0;           /* FreeBSD has no per-thread rdtsc trap: QPC is patched up front */
+#endif
     static int m = -1;
     if (m < 0) {
         const char *e = getenv("RECOMP_TSC");
@@ -226,6 +419,7 @@ static __thread int s_tsc_trapped;
  * trapped (16,000 a second from the kernel layer's waits on Simpsons).
  * Defined in the executable, so the runtime linked into it binds here;
  * libraries loaded later keep libc's and lift the trap on their first read. */
+#if !defined(NATIVE_PS4)
 int clock_gettime(clockid_t c, struct timespec *ts)
 {
     static int (*real)(clockid_t, struct timespec *);
@@ -245,13 +439,16 @@ int gettimeofday(struct timeval *restrict tv, void *restrict tz)
         real = (int (*)(struct timeval *, void *))dlsym(RTLD_NEXT, "gettimeofday");
     return real(tv, tz);
 }
+#endif
 
 static void tsc_trap(int on)
 {
     if (!tsc_mode() || s_tsc_trapped == on)
         return;
     s_tsc_trapped = on;
+#if !defined(NATIVE_PS4)
     syscall(SYS_prctl, PR_SET_TSC, on ? PR_TSC_SIGSEGV : PR_TSC_ENABLE, 0, 0, 0);
+#endif
 }
 
 /* The console's counter: raw syscall, as the vDSO's would fault again. */
@@ -260,7 +457,7 @@ static uint64_t tsc_guest(void)
     static uint64_t origin;
     struct timespec ts;
     uint64_t ns;
-    syscall(SYS_clock_gettime, CLOCK_MONOTONIC, &ts);
+    raw_monotonic(&ts);
     ns = (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
     if (!origin)
         __atomic_compare_exchange_n(&origin, &(uint64_t){0}, ns, 0,
@@ -311,7 +508,7 @@ static void qpc_patch_head(uint32_t a)
     memcpy(b + 1, &rel, 4);
     s_qpc_heads[s_qpc_nheads] = a;
     __atomic_store_n(&s_qpc_nheads, s_qpc_nheads + 1, __ATOMIC_RELEASE);
-    syscall(SYS_mprotect, pg, 8192, PROT_READ | PROT_WRITE | PROT_EXEC);
+    raw_mprotect(pg, 8192, PROT_READ | PROT_WRITE | PROT_EXEC);
     __atomic_store_n((uint16_t *)f, (uint16_t)0xFEEB, __ATOMIC_RELEASE);   /* jmp $ */
     f[2] = b[2]; f[3] = b[3]; f[4] = b[4];
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
@@ -319,7 +516,7 @@ static void qpc_patch_head(uint32_t a)
     {
         char m[112];
         int n = snprintf(m, sizeof m, "[native] QueryPerformanceCounter at 0x%08X sent to the gate (head)\n", a - 4);
-        if (n > 0) syscall(SYS_write, 2, m, (size_t)n);
+        if (n > 0) raw_write(2, m, (size_t)n);
     }
 }
 
@@ -372,7 +569,7 @@ static void qpc_patch(uint32_t a)
             uintptr_t pg = ((uintptr_t)(q < ip ? q : ip)) & ~(uintptr_t)4095;
             int32_t rel = (int32_t)(NATIVE_QPC_STUB - ((uint32_t)(uintptr_t)q + 5));
             uint16_t jmp = (uint16_t)(0xEB | (uint16_t)((uint8_t)(int8_t)(q - (ip + 2))) << 8);
-            syscall(SYS_mprotect, pg, 8192, PROT_READ | PROT_WRITE | PROT_EXEC);
+            raw_mprotect(pg, 8192, PROT_READ | PROT_WRITE | PROT_EXEC);
             q[0] = 0xE9;
             memcpy(q + 1, &rel, 4);
             __atomic_store_n((uint16_t *)ip, jmp, __ATOMIC_RELEASE);
@@ -380,12 +577,38 @@ static void qpc_patch(uint32_t a)
         {
             char b[96];
             int m = snprintf(b, sizeof b, "[native] QueryPerformanceCounter at 0x%08X sent to the gate\n", a - 4);
-            if (m > 0) syscall(SYS_write, 2, b, (size_t)m);
+            if (m > 0) raw_write(2, b, (size_t)m);
         }
         return;
     }
     qpc_patch_head(a);
 }
+
+#if defined(NATIVE_PS4)
+/* No rdtsc trap on the PS4: find the XDK's QueryPerformanceCounter in the
+ * image up front and send each copy to the gate. Other rdtsc reads see the
+ * host's counter. */
+static void qpc_scan_image(void)
+{
+    const uint32_t base = 0x10000u;
+    uint32_t size, a, n = 0;
+
+    if (G32(base) != 0x48454258u)            /* "XBEH" */
+        return;
+    size = G32(base + 0x10C);                /* SizeOfImage */
+    if (size < sizeof k_qpc || size > 0x4000000u)
+        return;
+    for (a = base; a + sizeof k_qpc <= base + size; a++) {
+        const uint8_t *p = (const uint8_t *)(uintptr_t)a;
+        if (p[0] == 0x8B && p[4] == 0x0F && p[5] == 0x31
+                && !memcmp(p, k_qpc, sizeof k_qpc)) {
+            qpc_patch(a + 4);
+            n++;
+        }
+    }
+    fprintf(stderr, "[native] %u QueryPerformanceCounter copies in the image\n", n);
+}
+#endif
 
 /* rdtsc (0F 31) or rdtscp (0F 01 F9) at the fault: 1 if emulated. */
 static int emulate_tsc(ucontext_t *uc, int in_guest)
@@ -416,7 +639,9 @@ static int emulate_tsc(ucontext_t *uc, int in_guest)
          * with its own flag still clear, and a no-op here re-ran the
          * rdtsc into the same fault for ever. */
         s_tsc_trapped = 0;
+#if !defined(NATIVE_PS4)
         syscall(SYS_prctl, PR_SET_TSC, PR_TSC_ENABLE, 0, 0, 0);
+#endif
         return 1;
     }
     g[REG_RAX] = (greg_t)(uint32_t)v;
@@ -438,7 +663,13 @@ static NativeThread *nt_self(void)
         fprintf(stderr, "[native] out of memory for thread state\n");
         abort();
     }
-    t->tid = (pid_t)syscall(SYS_gettid);
+#if defined(NATIVE_PS4)
+    t->tid = nt_thread_id();
+    xbox_fbsd_syscall3(XBOX_FBSD_SYS_sysarch, XBOX_FBSD_AMD64_GET_FSBASE,
+                       (long)&t->host_fsbase, 0);
+#else
+    t->tid = (long)syscall(SYS_gettid);
+#endif
     t->guest_mxcsr = 0x1F80;          /* power-on: all exceptions masked */
     t->guest_fcw = 0x027F;            /* XDK CRT: 53-bit precision, masked */
     /* Signals taken in guest code must not land on the title's stack: a
@@ -453,6 +684,10 @@ static NativeThread *nt_self(void)
         if (t->altstack)
             sigaltstack(&ss, NULL);
     }
+#if defined(NATIVE_PS4)
+    s_nt_self = t;
+    nt_register(t);
+#else
     __asm__ volatile("wrgsbase %0" :: "r"((uint64_t)(uintptr_t)t));
     {
         /* A trapped creator's trap came along with the clone. */
@@ -460,6 +695,7 @@ static NativeThread *nt_self(void)
         if (syscall(SYS_prctl, PR_GET_TSC, &st, 0, 0, 0) == 0)
             s_tsc_trapped = st == PR_TSC_SIGSEGV;
     }
+#endif
     return t;
 }
 
@@ -468,7 +704,7 @@ static NativeThread *nt_self(void)
  * initialiser (0x4000), which natively means the main TIB. */
 static uint32_t guest_tib(void)
 {
-    return g_fs_base == XBOX_TIB_MAIN ? g_xbox_tib_main : g_fs_base;
+    return (!g_fs_base || g_fs_base == XBOX_TIB_MAIN) ? g_xbox_tib_main : g_fs_base;
 }
 
 /* ── Guest calls (recomp ABI in, native out) ───────────────── */
@@ -488,6 +724,9 @@ static void native_call(uint32_t va)
     t->esp = g_esp;
     t->eip = va;
     t->guest_fsbase = guest_tib();
+#if defined(NATIVE_PS4)
+    native_apply_tib(t);
+#endif
     if (t->depth < 16)
         t->entry_esp[t->depth] = g_esp;
     t->depth++;
@@ -764,6 +1003,21 @@ static int emulate_privileged(ucontext_t *uc)
 
 extern int xbox_Nv2aGuardFault(void *ucv, uintptr_t addr);
 
+/* A general-protection fault or privileged instruction (in/out, cli, hlt,
+ * int 2Dh). Linux: SIGSEGV (or SIGILL) with si_addr NULL. FreeBSD/PS4:
+ * SIGBUS with trap T_PROTFLT (9), or T_PRIVINFLT (1), si_addr = rip. */
+static int is_gp_fault(int sig, const siginfo_t *si, const ucontext_t *uc)
+{
+#if defined(NATIVE_PS4)
+    unsigned trap = (unsigned)(uc->uc_mcontext.gregs[REG_TRAPNO] & 0xFFFFFFFF);
+    (void)si;
+    return (sig == SIGBUS || sig == SIGSEGV || sig == SIGILL) && (trap == 9 || trap == 1);
+#else
+    (void)uc;
+    return (sig == SIGSEGV || sig == SIGILL) && si->si_addr == NULL;
+#endif
+}
+
 static void native_sig_entry(int sig, siginfo_t *si, void *ucv)
 {
     NativeThread *t = nt_get();
@@ -771,8 +1025,15 @@ static void native_sig_entry(int sig, siginfo_t *si, void *ucv)
     int swapped = 0, in_guest;
     uint32_t saved_esp = 0;
 
+#if defined(NATIVE_PS4)
+    /* The kernel enters every handler with the host's fs base. */
+    fsb = 0;
+    (void)host;
+    if (0) {
+#else
     __asm__ volatile("rdfsbase %0" : "=r"(fsb));
     if (t && t->host_fsbase && fsb != t->host_fsbase) {
+#endif
         host = t->host_fsbase;
         __asm__ volatile("wrfsbase %0" :: "r"(host));
         swapped = 1;
@@ -805,8 +1066,8 @@ static void native_sig_entry(int sig, siginfo_t *si, void *ucv)
     int tsc_lift = s_tsc_trapped;
     if (tsc_lift)
         tsc_trap(0);
-    if ((sig == SIGSEGV || sig == SIGILL) && in_guest
-            && si->si_addr == NULL && emulate_privileged((ucontext_t *)ucv)) {
+    if (in_guest && is_gp_fault(sig, si, (ucontext_t *)ucv)
+            && emulate_privileged((ucontext_t *)ucv)) {
         /* handled */
     } else if (sig == SIGSEGV && in_guest
             && xbox_Nv2aGuardFault(ucv, (uintptr_t)si->si_addr)) {
@@ -828,11 +1089,21 @@ static void native_sig_entry(int sig, siginfo_t *si, void *ucv)
 
     if (in_guest)
         g_esp = saved_esp;
+#if !defined(NATIVE_PS4)
     if (swapped)
         __asm__ volatile("wrfsbase %0" :: "r"(fsb));
+#else
+    (void)swapped; (void)fsb;
+#endif
 }
 
+#if defined(NATIVE_PS4)
+/* orbis_signal_fix.h sends every sigaction() call here. */
+#define __real_sigaction xbox_ps4_sigaction_raw
+#define __wrap_sigaction xbox_ps4_sigaction
+#else
 int __real_sigaction(int, const struct sigaction *, struct sigaction *);
+#endif
 int __wrap_sigaction(int sig, const struct sigaction *act, struct sigaction *old);
 int __wrap_sigaction(int sig, const struct sigaction *act, struct sigaction *old)
 {
@@ -864,6 +1135,10 @@ int __wrap_sigaction(int sig, const struct sigaction *act, struct sigaction *old
 
 static int make_fs_selector(void)
 {
+#if defined(NATIVE_PS4)
+    g_native_fs_sel = NATIVE_FS32;    /* GDT GUGS32: base = low 32 bits of GS base */
+    return 1;
+#else
     struct user_desc d;
     memset(&d, 0, sizeof d);
     d.entry_number = 0;
@@ -878,6 +1153,7 @@ static int make_fs_selector(void)
     }
     g_native_fs_sel = (0 << 3) | 4 | 3;   /* LDT index 0, RPL 3 */
     return 1;
+#endif
 }
 
 static void put_far64_tramp(uint8_t *p, void *target)
@@ -988,6 +1264,9 @@ int native_cpu_init(void)
     }
     fprintf(stderr, "[native] gate page at 0x%08X; %u kernel imports routed"
             " (thunk table 0x%08X)\n", NATIVE_GATE_VA, patched, base);
+#if defined(NATIVE_PS4)
+    qpc_scan_image();
+#endif
     suspend_init();
     nt_self();
     return 1;
@@ -1000,3 +1279,19 @@ void native_run_entry(uint32_t entry_va)
     G32(g_esp) = 0;                         /* the dummy return address */
     fn();
 }
+
+#if defined(NATIVE_PS4)
+/* Weak hooks the runtime calls when present (the interpreter defines them).
+ * A PS4 module cannot carry an unresolved weak symbol (create-fself wants a
+ * library for every import), so the native loader defines them empty. */
+void xbox_guest_counters(uint64_t out[4]);
+void xbox_guest_counters(uint64_t out[4])
+{
+    out[0] = out[1] = out[2] = out[3] = 0;
+}
+void xbox_stall_report(double t0_s, double t1_s);
+void xbox_stall_report(double t0_s, double t1_s)
+{
+    (void)t0_s; (void)t1_s;
+}
+#endif

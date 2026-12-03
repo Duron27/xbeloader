@@ -128,7 +128,17 @@ static uint32_t xbe_entry(const uint8_t *x, size_t n)
 
 /* ── Faults ──────────────────────────────────────────────── */
 
-#if !defined(__XSDK__) && !defined(_WIN32) && !defined(__ORBIS__)
+#if defined(__ORBIS__)
+#define strsignal(s) xbl_signame(s)
+static const char *xbl_signame(int s)
+{
+    static char b[16];
+    snprintf(b, sizeof b, "signal %d", s);
+    return b;
+}
+#endif
+
+#if !defined(__XSDK__) && !defined(_WIN32) && (!defined(__ORBIS__) || !defined(XBOX_GUEST_TABLE))
 static sigset_t g_term_set;
 
 static void *term_waiter(void *arg)
@@ -159,6 +169,11 @@ static void on_fault(int sig, siginfo_t *si, void *ucv)
             fprintf(stderr, "[CRASH] %s in guest code at eip=0x%08X, address 0x%08X\n",
                     strsignal(sig), (uint32_t)g[REG_RIP],
                     (uint32_t)(uintptr_t)si->si_addr);
+#if defined(REG_TRAPNO) && defined(REG_ERR)
+            fprintf(stderr, "  trap %u error %#llx cs %#llx\n",
+                    (unsigned)(g[REG_TRAPNO] & 0xFFFFFFFF), (unsigned long long)g[REG_ERR],
+                    (unsigned long long)g[REG_CSGSFS]);
+#endif
             fprintf(stderr, "  eax=%08X ecx=%08X edx=%08X ebx=%08X\n"
                             "  esp=%08X ebp=%08X esi=%08X edi=%08X\n",
                     (uint32_t)g[REG_RAX], (uint32_t)g[REG_RCX], (uint32_t)g[REG_RDX],
@@ -199,12 +214,16 @@ static void install_handlers(void)
     struct sigaction sa;
     pthread_t t;
 
+#if !defined(__ORBIS__)
     sigemptyset(&g_term_set);
     sigaddset(&g_term_set, SIGTERM);
     sigaddset(&g_term_set, SIGINT);
     pthread_sigmask(SIG_BLOCK, &g_term_set, NULL);
     if (pthread_create(&t, NULL, term_waiter, NULL) == 0)
         pthread_detach(t);
+#else
+    (void)t; (void)term_waiter;
+#endif
 
     memset(&sa, 0, sizeof sa);
     sa.sa_sigaction = on_fault;
@@ -390,11 +409,56 @@ static void guest_release(void)
         munmap(s_guest_hold, GUEST_HOLD_HI - GUEST_HOLD_LO);
     s_guest_hold = NULL;
 }
+#elif defined(__ORBIS__) && !defined(XBOX_GUEST_TABLE)
+#include <sys/mman.h>
+/* PS4 native: the system loads every eboot at 0x400000, inside guest RAM.
+ * Ours is the stub that loaded this module and called xbeloader_main; it
+ * never runs again (the loader leaves with _exit), so its pages go. */
+static void guest_hold(void) { }
+static void guest_release(void)
+{
+    uintptr_t a, end = 0x400000;
+    for (a = 0x400000; a < 0x2000000; a += 0x4000) {
+        void *q = mmap((void *)a, 0x4000, PROT_READ, MAP_PRIVATE | MAP_ANON, -1, 0);
+        if (q == (void *)a) {
+            munmap(q, 0x4000);
+            end = a;
+            break;
+        }
+        if (q != MAP_FAILED)
+            munmap(q, 0x4000);
+    }
+    if (end > 0x400000) {
+        int r = munmap((void *)0x400000, end - 0x400000);
+        fprintf(stderr, "[xbeloader] stub eboot 0x400000..%#lx released (%d)\n",
+                (unsigned long)end, r);
+    }
+}
 #else
 /* xsdk and Windows: no fixed-address mappings to hold; these builds use the
  * guest-address table (XBOX_GUEST_TABLE). */
 static void guest_hold(void) { }
 static void guest_release(void) { }
+#endif
+
+#if defined(XBELOADER_PRX)
+int32_t sceKernelAvailableFlexibleMemorySize(size_t *size);
+static void ps4_mem_log(const char *at)
+{
+    size_t fm = 0;
+    sceKernelAvailableFlexibleMemorySize(&fm);
+    fprintf(stderr, "[xbeloader] flexible memory free %zu MB (%s)\n", fm >> 20, at);
+}
+/* For the GPU executor's out-of-memory reports (nv2a_pb_exec.c, weak). */
+size_t xbox_host_free_bytes(void);
+size_t xbox_host_free_bytes(void)
+{
+    size_t fm = 0;
+    sceKernelAvailableFlexibleMemorySize(&fm);
+    return fm;
+}
+#else
+#define ps4_mem_log(at) ((void)0)
 #endif
 
 static int loader_main(void)
@@ -428,6 +492,7 @@ static int loader_main(void)
      * a host one faults at once instead of reading the wrong bytes. */
     (void)guest_release;
 #endif
+    ps4_mem_log("before the layout");
     if (!xbox_MemoryLayoutInit(xbe, xbe_size)) {
         fprintf(stderr, "xbeloader: guest memory layout failed\n");
         return 1;
@@ -440,6 +505,7 @@ static int loader_main(void)
                 g_apu_state ? "up" : "FAILED to initialise");
     }
 
+    ps4_mem_log("after the layout");
     xbox_kernel_init();
     xbox_path_init(s_game_dir, xbox_root_layout());
     {   /* XeImageFileName: where on the console this XBE sits. */
@@ -451,6 +517,7 @@ static int loader_main(void)
 #ifdef XBOXRECOMP_HAS_VULKAN
     {
         const char *vk = getenv("RECOMP_VULKAN");
+        ps4_mem_log("before Vulkan");
         if (vk && vk[0] == '1')
             fprintf(stderr, "[xbeloader] Vulkan back end: %s\n",
                     nv2a_vk_register() ? "on" : "unavailable, CPU rasteriser");
@@ -595,20 +662,19 @@ static const char *xbox_root_layout(void)
     return sys;
 }
 
-#if defined(__XSDK__)
-/* Xbox 360: the console's command line holds only the XEX's name, so the
- * title to run comes from game:\xeloader.cfg beside it. The first line that
- * is not KEY=VALUE or a # comment is the XBE's path; KEY=VALUE lines set
- * RECOMP_* options as the environment does on the PC. */
+#if defined(__XSDK__) || (defined(__ORBIS__) && !defined(XBELOADER_EMBEDDED))
+/* The launch config: the image to run on its first line, KEY=VALUE lines
+ * for the environment. The 360 reads game:\\xeloader.cfg, the PS4
+ * PS4_LAUNCH_DIR/xbeloader.cfg: neither gets a command line from its shell. */
 static char s_cfg_xbe[512];
 
-static const char *xsdk_read_config(void)
+static const char *read_launch_config(const char *path)
 {
-    FILE *f = fopen("game:\\xeloader.cfg", "r");
+    FILE *f = fopen(path, "r");
     char line[600];
 
     if (!f) {
-        fprintf(stderr, "[xeloader] no game:\\xeloader.cfg: nothing to run\n");
+        fprintf(stderr, "[xbeloader] no %s: nothing to run\n", path);
         return NULL;
     }
     while (fgets(line, sizeof line, f)) {
@@ -634,6 +700,13 @@ static const char *xsdk_read_config(void)
     return s_cfg_xbe[0] ? s_cfg_xbe : NULL;
 }
 
+#endif
+
+#if defined(__XSDK__)
+/* Xbox 360: the console's command line holds only the XEX's name, so the
+ * title to run comes from game:\xeloader.cfg beside it. The first line that
+ * is not KEY=VALUE or a # comment is the XBE's path; KEY=VALUE lines set
+ * RECOMP_* options as the environment does on the PC. */
 /* A quick reboot from the previous image (kernel_bridge.c relaunch_xsdk):
  * XAM's launch data names the XBE to run and carries the launch data page's
  * non-zero spans. The page goes to a file for RECOMP_LAUNCH_PAGE, as on the
@@ -723,9 +796,135 @@ static void xsdk_exit_timer(void)
 }
 #endif
 
+#if defined(__ORBIS__) && !defined(XBELOADER_EMBEDDED)
+/* PlayStation 4, started from the home screen: no command line. The game
+ * comes from PS4_LAUNCH_DIR/xbeloader.cfg; that folder is also the Xbox root
+ * (C:, E:, saves) unless the cfg sets RECOMP_XBOX_ROOT. A quick reboot into
+ * another image of the disc (XLaunchNewImage) restarts the app on it, named
+ * in next.txt with its launch data page. */
+#include <sys/stat.h>
+#include <fcntl.h>
+#include "platform/recomp_exit_hook.h"
+int sceSystemServiceLoadExec(const char *path, char *const argv[]);
+int sceKernelDebugOutText(int channel, const char *text, ...);
+
+#define PS4_LAUNCH_DIR "/data/xbeloader"
+static char s_ps4_next[1024];
+
+static void ps4_relaunch(const char *xbe, const char *page_file)
+{
+    FILE *f = fopen(PS4_LAUNCH_DIR "/next.txt", "w");
+    if (f) {
+        fprintf(f, "%s\n%s\n", xbe, page_file ? page_file : "");
+        fclose(f);
+    }
+    fflush(NULL);
+    sceSystemServiceLoadExec("/app0/eboot.bin", NULL);
+    _exit(1);
+}
+
+static const char *ps4_standalone_start(void)
+{
+    const char *xbe;
+    FILE *f;
+
+    mkdir(PS4_LAUNCH_DIR, 0777);
+    chmod(PS4_LAUNCH_DIR, 0777);
+    {
+        /* stdout/stderr to xbeloader.log. dup2 onto fds 1/2 is refused
+         * here, and the stdout/stderr pointers are const (libc never
+         * re-reads them), so the descriptor inside each FILE is replaced:
+         * musl keeps it at offset 0x78 (read by __stdio_write). */
+        int fd = open(PS4_LAUNCH_DIR "/xbeloader.log", O_WRONLY | O_CREAT | O_TRUNC, 0666);
+        if (fd >= 0) {
+            fflush(stdout);
+            fflush(stderr);
+            *(int *)((char *)stdout + 0x78) = fd;
+            *(int *)((char *)stderr + 0x78) = fd;
+            fprintf(stderr, "[xbeloader] log open\n");
+        }
+        sceKernelDebugOutText(0, fd >= 0 ? "[xbeloader] log: " PS4_LAUNCH_DIR "/xbeloader.log\n"
+                                         : "[xbeloader] log: could not open it\n");
+    }
+    xbe = read_launch_config(PS4_LAUNCH_DIR "/xbeloader.cfg");
+    default_env("RECOMP_XBOX_ROOT", PS4_LAUNCH_DIR);
+    /* Guest memory comes from the app's flexible memory, ~185 MB in all;
+     * the PC's 190 MB extended-VMA window alone used it up, and then no
+     * thread could get a stack. 64 MB, as on the 360. */
+    default_env("RECOMP_EXT_VMA_MB", "64");
+    recomp_host_relaunch = ps4_relaunch;
+
+    /* A quick reboot left the next image: it wins over the cfg's, once. */
+    f = fopen(PS4_LAUNCH_DIR "/next.txt", "r");
+    if (f) {
+        char page[1024] = "";
+        if (fgets(s_ps4_next, sizeof s_ps4_next, f)) {
+            s_ps4_next[strcspn(s_ps4_next, "\r\n")] = 0;
+            if (fgets(page, sizeof page, f)) {
+                page[strcspn(page, "\r\n")] = 0;
+                if (page[0])
+                    setenv("RECOMP_LAUNCH_PAGE", page, 1);
+            }
+        }
+        fclose(f);
+        remove(PS4_LAUNCH_DIR "/next.txt");
+        if (s_ps4_next[0])
+            xbe = s_ps4_next;
+    }
+    {
+        extern void xbox_InputInit(void);
+        xbox_InputInit();
+    }
+    sceKernelDebugOutText(0, "[xbeloader] starting ");
+    sceKernelDebugOutText(0, xbe ? xbe : "(nothing: write " PS4_LAUNCH_DIR "/xbeloader.cfg)");
+    sceKernelDebugOutText(0, "\n");
+    return xbe;
+}
+#endif
+
+#if defined(XBELOADER_PRX)
+/* The PS4 loader does not run a module's DT_INIT_ARRAY, and OpenOrbis's
+ * crtlib module_start walks bounds of its own that are empty: C++ static
+ * constructors never ran (glslang's keyword table among them, so every
+ * shader failed with "Unable to parse built-ins"). Run them here, once.
+ * The load base is _DYNAMIC's address less its link address, which the
+ * linker leaves in GOT[0]. */
+#include <elf.h>
+extern const Elf64_Dyn _DYNAMIC[] __attribute__((visibility("hidden")));
+extern const uint64_t _GLOBAL_OFFSET_TABLE_[] __attribute__((visibility("hidden")));
+static volatile int s_prx_ctors_ran;
+__attribute__((constructor)) static void prx_ctor_mark(void) { s_prx_ctors_ran = 1; }
+
+static void prx_run_ctors(void)
+{
+    uintptr_t base = (uintptr_t)_DYNAMIC - (uintptr_t)_GLOBAL_OFFSET_TABLE_[0];
+    uintptr_t arr = 0;
+    size_t sz = 0, i;
+    const Elf64_Dyn *d;
+
+    if (s_prx_ctors_ran)
+        return;
+    for (d = _DYNAMIC; d->d_tag != DT_NULL; d++) {
+        if (d->d_tag == DT_INIT_ARRAY)
+            arr = base + d->d_un.d_ptr;
+        else if (d->d_tag == DT_INIT_ARRAYSZ)
+            sz = d->d_un.d_val;
+    }
+    for (i = 0; arr && i < sz / sizeof(void *); i++) {
+        void (*fn)(void) = ((void (**)(void))arr)[i];
+        if (fn && (uintptr_t)fn != (uintptr_t)-1)
+            fn();
+    }
+}
+#endif
+
 int main(int argc, char **argv)
 {
     int i;
+
+#if defined(XBELOADER_PRX)
+    prx_run_ctors();
+#endif
 
     for (i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--game-dir") && i + 1 < argc) {
@@ -744,7 +943,7 @@ int main(int argc, char **argv)
 #if defined(__XSDK__)
     if (!s_xbe_path) {
         /* The cfg's options apply to every image; its XBE only to the first. */
-        const char *cfg_xbe = xsdk_read_config();
+        const char *cfg_xbe = read_launch_config("game:\\xeloader.cfg");
         const char *next = xsdk_take_relaunch();
         s_xbe_path = next ? next : cfg_xbe;
     }
@@ -752,6 +951,10 @@ int main(int argc, char **argv)
     /* The extended-VMA window takes host memory up front on the 360 (the
      * table model backs it with one block): 64 MB, not the PC's 190. */
     default_env("RECOMP_EXT_VMA_MB", "64");
+#endif
+#if defined(__ORBIS__) && !defined(XBELOADER_EMBEDDED)
+    if (!s_xbe_path)
+        s_xbe_path = ps4_standalone_start();
 #endif
     if (!s_xbe_path) {
         usage();
@@ -844,5 +1047,11 @@ int main(int argc, char **argv)
     default_env("RECOMP_PB_WALK", "dma");
     install_handlers();
     guest_hold();
+#if defined(XBELOADER_PRX)
+    /* The stub eboot that called us is gone (guest_release). */
+    fflush(NULL);
+    _exit(xbox_HostWindowMain(loader_main));
+#else
     return xbox_HostWindowMain(loader_main);
+#endif
 }

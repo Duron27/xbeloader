@@ -32,9 +32,22 @@
 #define NATIVE_STUB_STRIDE  16u
 #define NATIVE_RETURN_VA    (NATIVE_GATE_VA + 0x60u)    /* guest routine returns here */
 
+#if defined(__ORBIS__)
+/* PS4 (FreeBSD 9 GDT): GUCODE32 / GUCODE / GUDATA. The title's fs: is GDT
+ * entry GUGS32 (0x1B), whose base the kernel loads from the low 32 bits of
+ * the thread's GS base at every switch-in; host code's fs is GUFS32 (0x13)
+ * with the full base put back by sysarch(AMD64_SET_FSBASE). No LDT, no
+ * fsgsbase on the PS4. */
+#define NATIVE_CS32  0x33
+#define NATIVE_CS64  0x43
+#define NATIVE_DS32  0x3B
+#define NATIVE_FS32  0x1B
+#define NATIVE_HOSTFS 0x13
+#else
 #define NATIVE_CS32  0x23   /* __USER32_CS */
 #define NATIVE_CS64  0x33   /* __USER_CS */
 #define NATIVE_DS32  0x2B   /* __USER_DS */
+#endif
 
 /* Set up the gate page, the LDT selector and the signal wrapper. Call after
  * xbox_MemoryLayoutInit and xbox_kernel_bridge_init. Returns 0 on failure. */

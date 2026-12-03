@@ -81,20 +81,26 @@ extern uint32_t xbox_VblankCount(void);
 
 /* Instructions per x86_run slice: how often a thread looks at a pending
  * SuspendThread when it makes no kernel calls. */
+#if defined(__ORBIS__)
+#define INTERP_SLICE  100000u
+#else
 #define INTERP_SLICE  20000u
+#endif
 
 #define MAX_DEPTH 16
 
-#if defined(__XSDK__)
-/* The Xbox 360: guest code runs on the x86 -> PowerPC JIT (xbox360/jit),
- * which hands what it doesn't translate to the interpreter. One guest thread
- * at a time inside it (s_jit_lock); slices end at kernel calls, so a thread
- * holds it for at most INTERP_SLICE instructions. RECOMP_JIT=0: interpreter
- * only. The code pool is the title's .jit section (xsdk's GUIDE.md). */
+#if defined(__XSDK__) || defined(__ORBIS__)
+/* Xbox 360 (x86 -> PowerPC JIT) and PS4 (x86-32 -> x86-64 JIT): guest code
+ * runs on xbox360/jit, handing any unhandled instruction to the interpreter.
+ * One guest thread at a time inside it (s_jit_lock); slices end at kernel
+ * calls, so a thread holds it for at most INTERP_SLICE instructions.
+ * RECOMP_JIT=0: interpreter only. */
 #include "jit.h"
 #include "xdk_hooks.h"
+#if defined(__XSDK__)
 #include <xsdk/jit.h>
 __asm__(".section .jit,\"awx\",@nobits\n.balign 0x10000\n.skip 0x1000000\n.previous\n");
+#endif
 static int s_jit;
 /* The JIT lock, handed over in arrival order (a ticket lock). A plain mutex
  * goes back to the thread that just let it go: a thread ending one slice
@@ -119,11 +125,13 @@ enum { JL_FREE, JL_HELD, JL_RESERVED };
 static pthread_mutex_t s_jit_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t s_jit_turn = PTHREAD_COND_INITIALIZER;
 static unsigned s_jit_next, s_jit_serving;
+static volatile int s_jit_waiters;
 static int s_jit_fair = -1, s_jl_state;
 static const void *s_jl_owner;
 static uint64_t s_jl_turn0, s_jl_until, s_jit_quantum_ns, s_jit_reserve_ns;
 static __thread char t_jl_token;    /* its address names the thread */
 static __thread int t_jl_retook;    /* took the lock back from a reservation */
+static __thread int t_jit_held;     /* this thread currently holds s_jit_lock */
 static uint64_t jl_now(void);
 extern int xbox_KernelSlotMayBlock(uint32_t slot);
 
@@ -149,30 +157,34 @@ static void jit_lock(void)
         return;
     }
     me = s_jit_next++;
-    for (;;) {
-        if (s_jl_state == JL_RESERVED && me == s_jit_serving + 1
-            && jl_now() >= s_jl_until) {
-            s_jit_serving++;        /* its holder did not come back in time */
-            s_jl_state = JL_FREE;
-            pthread_cond_broadcast(&s_jit_turn);
+    if (!(me == s_jit_serving && s_jl_state == JL_FREE)) {
+        __atomic_add_fetch(&s_jit_waiters, 1, __ATOMIC_SEQ_CST);
+        for (;;) {
+            if (s_jl_state == JL_RESERVED && me == s_jit_serving + 1
+                && jl_now() >= s_jl_until) {
+                s_jit_serving++;        /* its holder did not come back in time */
+                s_jl_state = JL_FREE;
+                pthread_cond_broadcast(&s_jit_turn);
+            }
+            if (me == s_jit_serving && s_jl_state == JL_FREE)
+                break;
+            if (me == s_jit_serving + 1) {
+                /* next in line: watch the holder's reservation, which is made
+                 * without waking anyone */
+                struct timespec ts;
+                uint64_t now = jl_now();
+                uint64_t left = (s_jl_state == JL_RESERVED && s_jl_until > now
+                                 ? s_jl_until - now : s_jit_reserve_ns) + 50000;
+                clock_gettime(CLOCK_REALTIME, &ts);
+                ts.tv_nsec += (long)(left % 1000000000ull);
+                ts.tv_sec += (time_t)(left / 1000000000ull) + ts.tv_nsec / 1000000000L;
+                ts.tv_nsec %= 1000000000L;
+                pthread_cond_timedwait(&s_jit_turn, &s_jit_lock, &ts);
+            } else {
+                pthread_cond_wait(&s_jit_turn, &s_jit_lock);
+            }
         }
-        if (me == s_jit_serving && s_jl_state == JL_FREE)
-            break;
-        if (me == s_jit_serving + 1) {
-            /* next in line: watch the holder's reservation, which is made
-             * without waking anyone */
-            struct timespec ts;
-            uint64_t now = jl_now();
-            uint64_t left = (s_jl_state == JL_RESERVED && s_jl_until > now
-                             ? s_jl_until - now : s_jit_reserve_ns) + 50000;
-            clock_gettime(CLOCK_REALTIME, &ts);
-            ts.tv_nsec += (long)(left % 1000000000ull);
-            ts.tv_sec += (time_t)(left / 1000000000ull) + ts.tv_nsec / 1000000000L;
-            ts.tv_nsec %= 1000000000L;
-            pthread_cond_timedwait(&s_jit_turn, &s_jit_lock, &ts);
-        } else {
-            pthread_cond_wait(&s_jit_turn, &s_jit_lock);
-        }
+        __atomic_sub_fetch(&s_jit_waiters, 1, __ATOMIC_SEQ_CST);
     }
     s_jl_state = JL_HELD;
     s_jl_owner = &t_jl_token;
@@ -218,6 +230,42 @@ static void jit_unlock(void)
     jit_unlock_turn(t_jl_retook);
 }
 
+static void jit_acquire(void)
+{
+    if (!t_jit_held) {
+        jit_lock();
+        t_jit_held = 1;
+    }
+}
+
+static void jit_release(int keep)
+{
+    if (t_jit_held) {
+        t_jit_held = 0;
+        jit_unlock_turn(keep);
+    }
+}
+
+static void jit_release_now(void)
+{
+    jit_release(0);
+}
+
+static int jit_keep_across_ordinal(uint32_t ord)
+{
+    switch (ord) {
+    case 277: case 278: /* RtlEnterCriticalSection* (calls xbox_GuestCpuBlocked if contended) */
+    case 294: case 295: /* RtlLeaveCriticalSection* (calls xbox_GuestCpuBlocked before handoff) */
+    case 291:           /* RtlInitializeCriticalSection */
+    case 51: case 52: case 53: case 54: case 55: /* Interlocked* */
+    case 126: case 127: case 128: /* KeQueryPerformanceCounter/Freq/SystemTime */
+    case 279: case 289: case 290: case 301: case 302: case 304: case 305: /* Rtl* helpers */
+        return 1;
+    default:
+        return 0;
+    }
+}
+
 static uint64_t jl_now(void)
 {
     struct timespec ts;
@@ -227,16 +275,18 @@ static uint64_t jl_now(void)
 
 static void jit_code_written(uint32_t va, uint32_t len)
 {
-    jit_lock();
+    int had = t_jit_held;
+    if (!had) jit_lock();
     jit_invalidate(va, len);
-    jit_unlock();
+    if (!had) jit_unlock();
 }
 
 static void jit_mem_changed_hook(void)
 {
-    jit_lock();
+    int had = t_jit_held;
+    if (!had) jit_lock();
     jit_mem_changed();
-    jit_unlock();
+    if (!had) jit_unlock();
 }
 
 static void jit_dump_line(const char *line) { fprintf(stderr, "%s\n", line); }
@@ -252,13 +302,27 @@ static void jit_setup(void)
     }
     if (getenv("RECOMP_JIT_DEBUG") && atoi(getenv("RECOMP_JIT_DEBUG")))
         jit_set_debug(1);
+#if defined(__XSDK__)
     xsdk_jit_pool(&base, &bytes);
     if (!bytes || jit_init(base, bytes)) {
         fprintf(stderr, "[jit] off: no code pool (%u bytes at %p)\n", (unsigned)bytes, base);
         return;
     }
+#elif defined(__ORBIS__)
+    bytes = 32u << 20;
+    base = mmap(NULL, bytes, PROT_READ | PROT_WRITE | PROT_EXEC,
+                MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (base == MAP_FAILED) base = NULL;
+    if (!base || jit_init(base, bytes)) {
+        fprintf(stderr, "[jit] off: failed to allocate %u KB RWX code pool\n", (unsigned)(bytes >> 10));
+        return;
+    }
+#endif
     g_xbox_code_written = jit_code_written;
     g_xbox_mem_changed = jit_mem_changed_hook;
+#if defined(__ORBIS__)
+    g_xbox_before_block = jit_release_now;
+#endif
     s_jit = 1;
     e = getenv("RECOMP_JIT_FAST_FP");
     if (e && atoi(e)) {
@@ -266,9 +330,14 @@ static void jit_setup(void)
         if (atoi(e) >= 2)
             jit_options |= JIT_OPT_X87_VMX;
     }
+#if defined(__ORBIS__)
+    fprintf(stderr, "[jit] x86 -> x86-64 JIT on: %u KB code pool at %p\n",
+            (unsigned)(bytes >> 10), base);
+#else
     fprintf(stderr, "[jit] x86 -> PowerPC JIT on: %u KB code pool at %p%s\n", (unsigned)(bytes >> 10), base,
             (jit_options & JIT_OPT_X87_VMX) ? ", fast FP + VMX x87 (RECOMP_JIT_FAST_FP=2)"
           : (jit_options & JIT_OPT_FAST_FP) ? ", fast FP (RECOMP_JIT_FAST_FP=1)" : "");
+#endif
 }
 
 static void stall_where(X86 *c, int where);
@@ -280,11 +349,45 @@ static void stall_budget_eip(X86 *c, uint64_t ns);
 /* This thread's time waiting for and holding the JIT lock, and slices. */
 static __thread uint64_t t_wait_ns, t_hold_ns, t_slices;
 
+static int s_stall_prof_on = -1;
+static int stall_prof_enabled(void)
+{
+    if (s_stall_prof_on < 0) {
+        const char *a = getenv("RECOMP_STALL_PROF");
+        const char *b = getenv("RECOMP_ISR_STATS");
+        s_stall_prof_on = (a && a[0] == '1') || (b && b[0] == '1');
+    }
+    return s_stall_prof_on;
+}
+
 static X86Stop run_slice(X86 *c, uint64_t n)
 {
     X86Stop s;
     if (!s_jit)
         return x86_run(c, n);
+#if defined(__ORBIS__)
+    if (!stall_prof_enabled()) {
+        jit_acquire();
+        return jit_run(c, n);
+    }
+    stall_where(c, 1);
+    {
+        uint64_t w0 = stall_now(), t0;
+        jit_acquire();
+        stall_where(c, 4);
+        t0 = stall_now();
+        s = jit_run(c, n);
+        stall_hold(c, stall_now() - t0);
+        t_wait_ns += t0 - w0;
+        stall_wait(c, t0 - w0);
+        if (s == X86_STOP_BUDGET)
+            stall_budget_eip(c, stall_now() - t0);
+        t_hold_ns += stall_now() - t0;
+        t_slices++;
+    }
+    stall_where(c, 0);
+    return s;
+#else
     stall_where(c, 1);
     {
         uint64_t w0 = stall_now(), t0;
@@ -301,8 +404,6 @@ static X86Stop run_slice(X86 *c, uint64_t n)
         t_slices++;
     }
     stall_where(c, 0);
-    /* Keep the turn through a kernel call that cannot block, and between
-     * slices; hand over at one that can. */
     if (s == X86_STOP_BUDGET
         || (s == X86_STOP_KERNEL && c->eip >= INTERP_KWIN_BASE
             && c->eip != INTERP_RETURN_VA    /* a callback done: often for good */
@@ -312,6 +413,7 @@ static X86Stop run_slice(X86 *c, uint64_t n)
     }
     jit_unlock_turn(0);
     return s;
+#endif
 }
 #else
 #define run_slice x86_run
@@ -468,7 +570,7 @@ static void report_stop(const X86 *c, const char *why)
         return;
     fprintf(stderr, "[CRASH] %s in guest code at eip=0x%08X (stop %s, info 0x%X, address 0x%08X)\n",
             why, c->stop_eip, x86_stop_name(c->stop), c->stop_info, c->fault_addr);
-#if defined(__XSDK__)
+#if defined(__XSDK__) || defined(__ORBIS__)
     if (s_jit)
         jit_debug_dump(jit_dump_line);
 #endif
@@ -542,8 +644,12 @@ static void kernel_call(InterpThread *t)
         g_esp += 4;
     }
     t->where = 0;
-    if (t->depth == 1 && w32_SuspendPending() && xbox_IrqlIsPassive())
+    if (t->depth == 1 && w32_SuspendPending() && xbox_IrqlIsPassive()) {
+#if defined(__ORBIS__)
+        jit_release(0);
+#endif
         w32_SuspendPark();
+    }
     c->r[X86_EAX] = g_eax;
     c->r[X86_EDX] = g_edx;
     c->r[X86_ECX] = g_ecx;
@@ -569,6 +675,9 @@ static void maybe_unwind(InterpThread *t)
         d--;
     }
     if (d != t->depth) {
+#if defined(__ORBIS__)
+        jit_release(0);
+#endif
         t->unwind_to = (uint32_t)d;
         longjmp(*t->level[d - 1], 1);
     }
@@ -593,7 +702,7 @@ static InterpThread *s_sthreads[STALL_THREADS];
 static int s_nsthreads;
 static StallSample *s_sring;
 static volatile uint32_t s_shead;
-#if defined(__XSDK__)
+#if defined(__XSDK__) || defined(__ORBIS__)
 extern volatile int g_jit_translating __attribute__((weak));
 #endif
 
@@ -608,7 +717,7 @@ static void *stall_sampler(void *arg)
             InterpThread *t = s_sthreads[i];
             StallSample *e = &s_sring[s_shead++ & (STALL_RING - 1)];
             int w = t->where;
-#if defined(__XSDK__)
+#if defined(__XSDK__) || defined(__ORBIS__)
             if (w == 4 && &g_jit_translating && g_jit_translating)
                 w = 3;              /* translating (or another thread is, while this one runs) */
 #endif
@@ -628,7 +737,7 @@ void xbox_guest_counters(uint64_t out[4])
 {
     InterpThread *t = t_self;
     (void)t;
-#if defined(__XSDK__)
+#if defined(__XSDK__) || defined(__ORBIS__)
     out[0] = t_slices;
     out[1] = t_wait_ns;
     out[2] = t_hold_ns;
@@ -779,7 +888,7 @@ static void stats_slice(InterpThread *t)
         }
         memset(t->stat_gpu, 0, sizeof t->stat_gpu);
     }
-#if defined(__XSDK__)
+#if defined(__XSDK__) || defined(__ORBIS__)
     if (s_jit)
         fprintf(stderr, "[jit] %llu blocks, %llu insns translated / %llu interpreted, %llu entries, %llu flushes, %llu code writes, %llu refound, %llu hooks\n",
                 (unsigned long long)g_jit_stats.blocks, (unsigned long long)g_jit_stats.insns_jit,
@@ -787,9 +896,10 @@ static void stats_slice(InterpThread *t)
                 (unsigned long long)g_jit_stats.flushes, (unsigned long long)g_jit_stats.smc,
                 (unsigned long long)g_jit_stats.refound, (unsigned long long)g_jit_stats.hooks);
     if (s_jit) {
-        jit_lock();
+        int had = t_jit_held;
+        if (!had) jit_lock();
         jit_report(jit_dump_line);
-        jit_unlock();
+        if (!had) jit_unlock();
     }
 #endif
     t->stat_t0 = now;
@@ -801,6 +911,9 @@ static void stats_slice(InterpThread *t)
 static void run_level(InterpThread *t)
 {
     X86 *c = &t->cpu;
+#if defined(__ORBIS__)
+    unsigned fast_kcalls = 0;
+#endif
     for (;;) {
         X86Stop s;
         /* RECOMP_INTERP_TRACE=N: the first N instructions, one at a time,
@@ -815,20 +928,59 @@ static void run_level(InterpThread *t)
         }
         switch (s) {
         case X86_STOP_BUDGET:
+#if defined(__ORBIS__)
+            if (s_jit) {
+                static unsigned s_bud_rep;
+                if (__atomic_load_n(&s_jit_waiters, __ATOMIC_RELAXED) > 0)
+                    jit_release(0);
+                if ((++s_bud_rep & 63u) == 0) {
+                    static uint64_t s_last_jit_rep;
+                    uint64_t now = now_ns();
+                    if (!s_last_jit_rep) s_last_jit_rep = now;
+                    if (now - s_last_jit_rep >= 5000000000ull) {
+                        s_last_jit_rep = now;
+                        jit_release(0);
+                        jit_report(jit_dump_line);
+                    }
+                }
+            }
+#endif
             if (s_stats)
                 stats_slice(t);
-            if (t->depth == 1 && w32_SuspendPending() && xbox_IrqlIsPassive())
+            if (t->depth == 1 && w32_SuspendPending() && xbox_IrqlIsPassive()) {
+#if defined(__ORBIS__)
+                jit_release(0);
+#endif
                 w32_SuspendPark();
+            }
             continue;
         case X86_STOP_KERNEL:
             if (c->eip == INTERP_RETURN_VA)
                 return;
+#if defined(__ORBIS__)
+            if (s_jit) {
+                uint32_t slot = (c->eip - INTERP_KWIN_BASE) / 4u;
+                uint32_t ord = xbox_KernelSlotOrdinal(slot);
+                if (jit_keep_across_ordinal(ord)) {
+                    if (__atomic_load_n(&s_jit_waiters, __ATOMIC_RELAXED) > 0
+                        && (++fast_kcalls & 63u) == 0
+                        && jl_now() - s_jl_turn0 >= s_jit_quantum_ns) {
+                        jit_release(0);
+                    }
+                } else {
+                    jit_release(!xbox_KernelSlotMayBlock(slot));
+                }
+            }
+#endif
             kernel_call(t);
             t->stat_kcalls++;
             if (t->depth > 1)
                 maybe_unwind(t);
             continue;
         case X86_STOP_INT:
+#if defined(__ORBIS__)
+            jit_release(0);
+#endif
             if (c->stop_info == 0x2D) {
                 debug_service(c);
                 continue;
@@ -836,6 +988,9 @@ static void run_level(InterpThread *t)
             report_stop(c, "software interrupt");
             abort();
         case X86_STOP_HLT:
+#if defined(__ORBIS__)
+            jit_release(0);
+#endif
             c->eip = c->stop_eip + 1;
             sched_yield();
             continue;
@@ -1110,12 +1265,19 @@ static void interp_call(uint32_t va)
     t->level[t->depth] = &here;
     t->depth++;
     my_depth = t->depth;
+#if defined(__ORBIS__)
+    int outer_jit_held = t_jit_held;
+#endif
     if (setjmp(here)) {
         /* An inner level unwound to this one: the guest state in c is live,
          * and this level carries on with it. */
         t->depth = my_depth;
     }
     run_level(t);
+#if defined(__ORBIS__)
+    if (!outer_jit_held)
+        jit_release(0);
+#endif
     t->depth--;
     g_eax = c->r[X86_EAX]; g_ecx = c->r[X86_ECX]; g_edx = c->r[X86_EDX];
     g_ebx = c->r[X86_EBX]; g_esi = c->r[X86_ESI]; g_edi = c->r[X86_EDI];
@@ -1281,7 +1443,7 @@ int native_cpu_init(void)
         w32_SetSuspendSignal(SIGRTMIN + 3);
 #endif
 
-#if defined(__XSDK__)
+#if defined(__XSDK__) || defined(__ORBIS__)
     jit_setup();
     if (s_jit) {
         const char *he = getenv("RECOMP_XDK_HOOKS");
