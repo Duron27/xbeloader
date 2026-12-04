@@ -515,6 +515,18 @@ static int loader_main(void)
 
     ps4_mem_log("after the layout");
     xbox_kernel_init();
+#if defined(__linux__) && !defined(__ORBIS__) && !defined(__XSDK__)
+    {   /* File I/O completion routines (ReadFileEx) run when the issuing
+         * thread next waits alertably, as on the console, not inside the
+         * read. Baldur's Gate: Dark Alliance reads with ReadFileEx and then
+         * waits alertably on an event nothing sets: only the completion
+         * ending that wait (STATUS_USER_APC) lets it go on, so run inline
+         * it waited forever. RECOMP_IO_APC_INLINE=1 is the old behaviour. */
+        extern void xbox_SetDeferredIoApc(int on);
+        const char *inl = getenv("RECOMP_IO_APC_INLINE");
+        xbox_SetDeferredIoApc(!(inl && inl[0] == '1'));
+    }
+#endif
     xbox_path_init(s_game_dir, xbox_root_layout());
     {   /* XeImageFileName: where on the console this XBE sits. */
         extern void xbox_SetImagePath(const char *host_xbe);
