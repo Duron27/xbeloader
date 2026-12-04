@@ -746,6 +746,9 @@ static void native_call(uint32_t va)
     }
 }
 
+static int s_sp_on;
+static void sp_count_kcall(uint32_t slot, uint32_t ret);
+
 /* Called from native_kgate64 on the host stack, host fs restored. */
 void native_kernel_call(NativeThread *t);
 void native_kernel_call(NativeThread *t)
@@ -754,6 +757,9 @@ void native_kernel_call(NativeThread *t)
     uint32_t slot = t->eax;
     uint32_t ret = G32(t->esp);
     recomp_func_t fn;
+
+    if (s_sp_on)
+        sp_count_kcall(slot, ret);
 
     if (slot == NATIVE_QPC_SLOT) {          /* QueryPerformanceCounter(LARGE_INTEGER *) */
         uint64_t v = tsc_guest();
@@ -1199,6 +1205,147 @@ static void suspend_init(void)
         w32_SetSuspendSignal(SIGRTMIN + 3);
 }
 
+
+/* ── Critical sections without the gate ──────────────────────
+ *
+ * With RECOMP_CS_MODE=guest a critical section lives in the title's own
+ * RTL_CRITICAL_SECTION (kernel_rtl.c): LockCount at +0x10 (-1 free),
+ * RecursionCount +0x14, OwningThread +0x18 = the owner's TIB, which every
+ * thread has at fs:[0x1C] (KPCR.SelfPcr). The uncontended Enter and Leave
+ * then need no host code at all, and a title that polls a lock -- Morrowind
+ * takes and drops one ~400,000 times a second on two threads -- pays a
+ * gate crossing (two system calls on the PS4) for each. These routines do
+ * the same steps as the C in guest code and jump to the slot's ordinary
+ * stub for everything else: a lock without the XDK's marker, one another
+ * thread holds, or a Leave a waiter is queued behind. */
+#define NATIVE_CS_FAST_VA  (NATIVE_GATE_VA + 0x200u)
+
+int xbox_cs_guest_mode(void);
+unsigned xbox_kernel_slot_ordinal(int slot);
+
+static uint8_t *cs_emit(uint8_t *p, const char *hex)
+{
+    while (*hex) {
+        unsigned v;
+        if (*hex == ' ') { hex++; continue; }
+        sscanf(hex, "%2x", &v);
+        *p++ = (uint8_t)v;
+        hex += 2;
+    }
+    return p;
+}
+
+/* jcc rel8 / jmp rel32 patching */
+static void cs_rel8(uint8_t *jcc_end, uint8_t *target)
+{
+    jcc_end[-1] = (uint8_t)(int8_t)(target - jcc_end);
+}
+
+static uint8_t *cs_jmp(uint8_t *p, uint32_t target_va)
+{
+    uint32_t here = (uint32_t)(uintptr_t)p + 5u, rel = target_va - here;
+    *p++ = 0xE9;
+    memcpy(p, &rel, 4);
+    return p + 4;
+}
+
+/* Returns the end of the code. VA == host address in the guest window. */
+static uint8_t *cs_emit_enter(uint8_t *p, uint32_t stub_va)
+{
+    uint8_t *j_marker, *j_notfree, *j_notours, *notfree, *slow_pop, *slow;
+    p = cs_emit(p, "8B 4C 24 04");                  /* mov ecx, [esp+4]        */
+    p = cs_emit(p, "81 39 01 00 04 00");            /* cmp dword [ecx], marker */
+    p = cs_emit(p, "75 00"); j_marker = p;          /* jne slow                */
+    p = cs_emit(p, "64 8B 15 1C 00 00 00");         /* mov edx, fs:[0x1C]      */
+    p = cs_emit(p, "53 31 DB");                     /* push ebx; xor ebx, ebx  */
+    p = cs_emit(p, "B8 FF FF FF FF");               /* mov eax, -1             */
+    p = cs_emit(p, "F0 0F B1 59 10");               /* lock cmpxchg [ecx+16],ebx */
+    p = cs_emit(p, "75 00"); j_notfree = p;         /* jne notfree             */
+    p = cs_emit(p, "89 51 18");                     /* mov [ecx+0x18], edx     */
+    p = cs_emit(p, "C7 41 14 01 00 00 00");         /* mov dword [ecx+0x14], 1 */
+    p = cs_emit(p, "5B C2 04 00");                  /* pop ebx; ret 4          */
+    notfree = p;
+    p = cs_emit(p, "39 51 18");                     /* cmp [ecx+0x18], edx     */
+    p = cs_emit(p, "75 00"); j_notours = p;         /* jne slow_pop            */
+    p = cs_emit(p, "F0 FF 41 10");                  /* lock inc dword [ecx+16] */
+    p = cs_emit(p, "FF 41 14");                     /* inc dword [ecx+0x14]    */
+    p = cs_emit(p, "5B C2 04 00");                  /* pop ebx; ret 4          */
+    slow_pop = p;
+    p = cs_emit(p, "5B");                           /* pop ebx                 */
+    slow = p;
+    p = cs_jmp(p, stub_va);
+    cs_rel8(j_marker, slow);
+    cs_rel8(j_notfree, notfree);
+    cs_rel8(j_notours, slow_pop);
+    return p;
+}
+
+static uint8_t *cs_emit_leave(uint8_t *p, uint32_t stub_va)
+{
+    uint8_t *j_marker, *j_notours, *j_recur, *j_waiter, *recur, *restore, *slow;
+    p = cs_emit(p, "8B 4C 24 04");                  /* mov ecx, [esp+4]        */
+    p = cs_emit(p, "81 39 01 00 04 00");            /* cmp dword [ecx], marker */
+    p = cs_emit(p, "75 00"); j_marker = p;          /* jne slow                */
+    p = cs_emit(p, "64 8B 15 1C 00 00 00");         /* mov edx, fs:[0x1C]      */
+    p = cs_emit(p, "39 51 18");                     /* cmp [ecx+0x18], edx     */
+    p = cs_emit(p, "75 00"); j_notours = p;         /* jne slow                */
+    p = cs_emit(p, "83 79 14 01");                  /* cmp dword [ecx+0x14], 1 */
+    p = cs_emit(p, "75 00"); j_recur = p;           /* jne recursive           */
+    p = cs_emit(p, "53");                           /* push ebx                */
+    p = cs_emit(p, "C7 41 18 00 00 00 00");         /* mov dword [ecx+0x18], 0 */
+    p = cs_emit(p, "C7 41 14 00 00 00 00");         /* mov dword [ecx+0x14], 0 */
+    p = cs_emit(p, "31 C0");                        /* xor eax, eax            */
+    p = cs_emit(p, "BB FF FF FF FF");               /* mov ebx, -1             */
+    p = cs_emit(p, "F0 0F B1 59 10");               /* lock cmpxchg [ecx+16],ebx */
+    p = cs_emit(p, "5B");                           /* pop ebx (flags kept)    */
+    p = cs_emit(p, "75 00"); j_waiter = p;          /* jne restore             */
+    p = cs_emit(p, "C2 04 00");                     /* ret 4                   */
+    restore = p;                                    /* a waiter queued: undo,  */
+    p = cs_emit(p, "89 51 18");                     /* mov [ecx+0x18], edx     */
+    p = cs_emit(p, "C7 41 14 01 00 00 00");         /* mov dword [ecx+0x14], 1 */
+    p = cs_emit(p, "EB 00");                        /* jmp slow: the C wakes it */
+    {
+        uint8_t *jmp_restore_end = p;
+        recur = p;
+        p = cs_emit(p, "FF 49 14");                 /* dec dword [ecx+0x14]    */
+        p = cs_emit(p, "F0 FF 49 10");              /* lock dec dword [ecx+16] */
+        p = cs_emit(p, "C2 04 00");                 /* ret 4                   */
+        slow = p;
+        p = cs_jmp(p, stub_va);
+        cs_rel8(jmp_restore_end, slow);
+    }
+    cs_rel8(j_marker, slow);
+    cs_rel8(j_notours, slow);
+    cs_rel8(j_recur, recur);
+    cs_rel8(j_waiter, restore);
+    return p;
+}
+
+/* Points the title's 277/294 thunks at the routines above. */
+static void cs_fast_install(uint8_t *gate, uint32_t thunk_base, uint32_t count)
+{
+    uint8_t *p = gate + (NATIVE_CS_FAST_VA - NATIVE_GATE_VA);
+    uint8_t *end = gate + (NATIVE_STUB_VA - NATIVE_GATE_VA);
+    uint32_t i, n = 0;
+    if (!xbox_cs_guest_mode())
+        return;
+    for (i = 0; thunk_base && i < count && i < XBOX_KERNEL_THUNK_TABLE_SIZE; i++) {
+        unsigned ord = xbox_kernel_slot_ordinal((int)i);
+        uint32_t stub = NATIVE_STUB_VA + i * NATIVE_STUB_STRIDE;
+        uint32_t va = (uint32_t)(uintptr_t)p;
+        if ((ord != 277 && ord != 294) || G32(thunk_base + i * 4) != stub)
+            continue;
+        if (end - p < 128)
+            break;
+        p = ord == 277 ? cs_emit_enter(p, stub) : cs_emit_leave(p, stub);
+        G32(thunk_base + i * 4) = va;
+        n++;
+    }
+    fprintf(stderr, "[native] critical sections: %u of Enter/Leave answered in guest code\n", n);
+}
+
+static void sample_prof_start(void);
+
 int native_cpu_init(void)
 {
     uint8_t *g;
@@ -1265,12 +1412,178 @@ int native_cpu_init(void)
     }
     fprintf(stderr, "[native] gate page at 0x%08X; %u kernel imports routed"
             " (thunk table 0x%08X)\n", NATIVE_GATE_VA, patched, base);
+    cs_fast_install(g, base, count);
 #if defined(NATIVE_PS4)
     qpc_scan_image();
 #endif
     suspend_init();
     nt_self();
+    sample_prof_start();
     return 1;
+}
+
+
+/* ── RECOMP_SAMPLE_PROF: where the CPU time goes ──────────────
+ *
+ * RECOMP_SAMPLE_PROF=1 (or a rate in Hz, default 1000) samples every thread
+ * of the process with ITIMER_PROF, so only threads using CPU get sampled,
+ * and every 10 s prints the hottest title addresses (guest EIP, and the
+ * caller from [esp]) and the hottest loader addresses (as offsets from
+ * native_cpu_init, which nm on the binary turns into names), plus the
+ * threads and how many cores the process kept busy. Off by default: the
+ * signal can cut a system call short. */
+#define SP_SLOTS 8192u
+typedef struct { volatile uint64_t key; volatile uint32_t n; } SpSlot;
+static SpSlot s_sp_guest[SP_SLOTS], s_sp_caller[SP_SLOTS], s_sp_host[SP_SLOTS], s_sp_thr[64];
+static volatile uint32_t s_sp_total, s_sp_in_guest, s_sp_dropped;
+static int s_sp_hz;
+
+static void sp_add(SpSlot *t, uint32_t slots, uint64_t key)
+{
+    uint32_t h = (uint32_t)((key * 0x9E3779B97F4A7C15ull) >> 40) & (slots - 1), i;
+    for (i = 0; i < 32; i++, h = (h + 1) & (slots - 1)) {
+        uint64_t k = t[h].key;
+        if (k == key || (k == 0 && __sync_bool_compare_and_swap(&t[h].key, 0, key))
+                || t[h].key == key) {
+            __sync_fetch_and_add(&t[h].n, 1);
+            return;
+        }
+    }
+    __sync_fetch_and_add(&s_sp_dropped, 1);
+}
+
+static SpSlot s_sp_kcall[1024];
+static volatile uint32_t s_sp_kcalls;
+unsigned xbox_kernel_slot_ordinal(int slot);
+
+/* Kernel calls by (ordinal, caller): key = ordinal << 32 | return EIP.
+ * The QPC stub's calls show as ordinal 0xFFFF. */
+static void sp_count_kcall(uint32_t slot, uint32_t ret)
+{
+    uint32_t ord = slot == NATIVE_QPC_SLOT ? 0xFFFFu : xbox_kernel_slot_ordinal((int)slot);
+    __sync_fetch_and_add(&s_sp_kcalls, 1);
+    sp_add(s_sp_kcall, 1024, ((uint64_t)ord << 32) | ret);
+}
+
+static void sp_on_prof(int sig, siginfo_t *si, void *ucv)
+{
+    const ucontext_t *uc = (const ucontext_t *)ucv;
+    const greg_t *g = (const greg_t *)uc->uc_mcontext.gregs;
+    (void)sig; (void)si;
+    __sync_fetch_and_add(&s_sp_total, 1);
+    sp_add(s_sp_thr, 64, (uint64_t)(uintptr_t)pthread_self());
+    if (native_ctx_is_guest(ucv)) {
+        uint32_t eip = (uint32_t)g[REG_RIP], esp = (uint32_t)g[REG_RSP];
+        __sync_fetch_and_add(&s_sp_in_guest, 1);
+        sp_add(s_sp_guest, SP_SLOTS, (uint64_t)eip + 1);
+        /* [esp] is the return address only at a function's first
+         * instructions; elsewhere it is whatever the frame holds. The top
+         * callers still show which routines a hot leaf serves. */
+        if (esp >= 0x10000u && esp < 0x04000000u)
+            sp_add(s_sp_caller, SP_SLOTS, (uint64_t)G32(esp) + 1);
+    } else {
+        sp_add(s_sp_host, SP_SLOTS, (uint64_t)g[REG_RIP]);
+    }
+}
+
+static int sp_cmp(const void *a, const void *b)
+{
+    const SpSlot *x = a, *y = b;
+    return x->n < y->n ? 1 : x->n > y->n ? -1 : 0;
+}
+
+/* Copies a table out, clears it, sorts by count; returns the entries. */
+static uint32_t sp_take(SpSlot *t, uint32_t slots, SpSlot *out)
+{
+    uint32_t i, n = 0;
+    for (i = 0; i < slots; i++) {
+        uint32_t c = __sync_lock_test_and_set(&t[i].n, 0);
+        if (c) { out[n].key = t[i].key; out[n].n = c; n++; }
+    }
+    qsort(out, n, sizeof *out, sp_cmp);
+    return n;
+}
+
+static void *sp_reporter(void *arg)
+{
+    static SpSlot tmp[SP_SLOTS];
+    struct timespec t0, t1;
+    (void)arg;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    for (;;) {
+        uint32_t total, guest, n, i;
+        double secs;
+        sleep(10);
+        clock_gettime(CLOCK_MONOTONIC, &t1);
+        secs = (t1.tv_sec - t0.tv_sec) + (t1.tv_nsec - t0.tv_nsec) / 1e9;
+        t0 = t1;
+        total = __sync_lock_test_and_set(&s_sp_total, 0);
+        guest = __sync_lock_test_and_set(&s_sp_in_guest, 0);
+        if (!total)
+            continue;
+        fprintf(stderr, "[SPROF] %.1f s: %u samples at %d Hz = %.2f cores busy;"
+                " title code %.1f%%, loader %.1f%% (anchor native_cpu_init=%p, dropped %u)\n",
+                secs, total, s_sp_hz, total / (double)s_sp_hz / secs,
+                100.0 * guest / total, 100.0 * (total - guest) / total,
+                (void *)native_cpu_init, __sync_lock_test_and_set(&s_sp_dropped, 0));
+        n = sp_take(s_sp_thr, 64, tmp);
+        fprintf(stderr, "[SPROF]  threads:");
+        for (i = 0; i < n && i < 10; i++)
+            fprintf(stderr, " %llx=%.1f%%", (unsigned long long)tmp[i].key, 100.0 * tmp[i].n / total);
+        fprintf(stderr, "\n");
+        n = sp_take(s_sp_guest, SP_SLOTS, tmp);
+        for (i = 0; i < n && i < 25; i++)
+            fprintf(stderr, "[SPROF]  title %08X %5.2f%%\n",
+                    (uint32_t)(tmp[i].key - 1), 100.0 * tmp[i].n / total);
+        n = sp_take(s_sp_caller, SP_SLOTS, tmp);
+        for (i = 0; i < n && i < 12; i++)
+            fprintf(stderr, "[SPROF]  [esp] %08X %5.2f%%\n",
+                    (uint32_t)(tmp[i].key - 1), 100.0 * tmp[i].n / total);
+        {
+            uint32_t kc = __sync_lock_test_and_set(&s_sp_kcalls, 0);
+            fprintf(stderr, "[SPROF]  kernel calls: %u (%.0f/s)\n", kc, kc / secs);
+            n = sp_take(s_sp_kcall, 1024, tmp);
+            for (i = 0; i < n && i < 15; i++)
+                fprintf(stderr, "[SPROF]  kcall ord %u from %08X: %u (%.0f/s)\n",
+                        (uint32_t)(tmp[i].key >> 32), (uint32_t)tmp[i].key,
+                        tmp[i].n, tmp[i].n / secs);
+        }
+        n = sp_take(s_sp_host, SP_SLOTS, tmp);
+        for (i = 0; i < n && i < 30; i++)
+            fprintf(stderr, "[SPROF]  loader %+lld %5.2f%%\n",
+                    (long long)(tmp[i].key - (uint64_t)(uintptr_t)native_cpu_init),
+                    100.0 * tmp[i].n / total);
+        fflush(stderr);
+    }
+    return NULL;
+}
+
+static void sample_prof_start(void)
+{
+    const char *e = getenv("RECOMP_SAMPLE_PROF");
+    struct sigaction sa;
+    struct itimerval it;
+    pthread_t th;
+    if (!e || !*e || !strcmp(e, "0"))
+        return;
+    s_sp_hz = atoi(e) > 1 ? atoi(e) : 1000;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_sigaction = sp_on_prof;
+    sa.sa_flags = SA_SIGINFO | SA_RESTART;
+    sigemptyset(&sa.sa_mask);
+    if (sigaction(SIGPROF, &sa, NULL) != 0) {
+        fprintf(stderr, "[SPROF] sigaction failed: %s\n", strerror(errno));
+        return;
+    }
+    s_sp_on = 1;
+    if (pthread_create(&th, NULL, sp_reporter, NULL) == 0)
+        pthread_detach(th);
+    memset(&it, 0, sizeof it);
+    it.it_interval.tv_usec = it.it_value.tv_usec = 1000000 / s_sp_hz;
+    if (setitimer(ITIMER_PROF, &it, NULL) != 0)
+        fprintf(stderr, "[SPROF] setitimer failed: %s\n", strerror(errno));
+    else
+        fprintf(stderr, "[SPROF] sampling at %d Hz, report every 10 s\n", s_sp_hz);
 }
 
 void native_run_entry(uint32_t entry_va)
