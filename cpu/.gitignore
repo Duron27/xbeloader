@@ -1,0 +1,11 @@
+build*/
+*.core
+__pycache__/
+*.pyc
+# build outputs
+jit/qemu/hello
+jit/xbeloader
+jit/xbeloader-interp
+jit/xbeloader-interp-table
+jit/*.xex
+jit/*.elf
