@@ -23,6 +23,8 @@
 
 /* pool: writable and executable memory (xsdk: the .jit section). 0 on success. */
 int jit_init(void *pool, size_t bytes);
+/* Dual-mapped RW/RX code pool (e.g. PS4 sceKernelJitCreateSharedMemory). */
+int jit_init_dual(void *rw_pool, void *rx_pool, size_t bytes);
 /* As x86_run. */
 X86Stop jit_run(X86 *c, uint64_t max_insns);
 /* Guest bytes [va, va+len) changed behind the JIT's back. */

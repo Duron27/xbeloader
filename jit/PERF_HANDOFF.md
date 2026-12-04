@@ -2,6 +2,57 @@
 
 Written 2026-12-01 for the next agent. Everything here was measured on the real console unless it says otherwise.
 
+## 0. Update 2026-12-02 (read this first)
+
+Claude did a day of console work after this handoff was written. What changed and what was learned:
+
+**Fixed (all pushed: xboxrecomp 360os-work 637e9e1, xbeloader main fae364a, xbox360 main 5bb4d4a)**
+- **New Game crashed.** Morrowind relaunches from Default.xbe into morrowind.xbe (HalReturnToFirmware → quick reboot). On the 360 this now goes through `xsdk_launch` with the launch page packed into launch data. The code is `relaunch_xsdk` in kernel_bridge.c, and the other end is `xsdk_take_relaunch` in xbeloader main.c.
+- **Black screen in morrowind.xbe.** xost refuses `gl_FragCoord.zw`, so the W-buffer depth fallback in nv2a_vk_shader.c now writes 1.0.
+- **Loading crawled at 0.7 MIPS.** Two causes:
+  - Every NtReadFile printed a `[READ]` line plus an fflush, and on the 360 that goes to disk and UDP. It is now behind `RECOMP_READ_LOG=1`.
+  - CreateThread workers sat on hw5. `xbox_GuestThreadPin` now places them, round-robin over `RECOMP_XSDK_GUEST_HW` (use `0,3,1`).
+  - After both fixes the main thread runs at 80–120 MIPS while loading, and New Game reaches gameplay in about 3–4 minutes.
+- **Fixed-function vertex transforms** now run on the worker pool (`RECOMP_FFP_MT`). On the 360 the pool workers are placed by `RECOMP_XSDK_POOL_HW` (default `3,1`). This made no measurable fps gain.
+- **Profiling tools:**
+  - `RECOMP_GPU_PROF` now also prints `xform X% for N vertices`.
+  - `scripts/shot360.py` grabs the whole frame (getmem of the xsdk `present` struct, then untile).
+  - `scripts/prof360.py` lists title threads. PC sampling through xbdm getcontext only returns kernel addresses, so it is useless for samples.
+
+**Where in-game time goes now (Morrowind exterior, 1.0–1.3 fps)**
+- The GPU thread walk is only ~50% busy. CPU FFP transforms are ~36% (about 68k vertices per frame), and the backend draw is ~8%.
+- The main guest thread runs at only 7–9 MIPS in-game, against 80–120 while loading. About 40% of its samples spin on GPU state 1, and 2–3 other guest threads run at 3–5 MIPS.
+- **Leading hypothesis:** the JIT lock (interp_cpu.c, one guest thread in JIT code at a time) serialises the game's threads in-game. The parallel JIT is the next big step:
+  - atomic 64-bit hash entries
+  - a translate mutex
+  - stop-the-world for jit_flush
+  - DISPATCH-level code exclusive
+  - Get an in-game `RECOMP_STALL_PROF=1` run first to confirm the jitwait share.
+- **After that:** do FFP on the GPU (generate a vertex shader, as xemu does) instead of CPU transforms.
+- **Still open:** xost refuses the vertex-program SPIR-V 4CADDBF468699F76 ("part of %730 stored before the whole of it"), so those programs run on the CPU.
+- **Not a problem:** the garbled menu text is fine in-game, per the user.
+
+**Run recipe used today**
+```
+XELOADER_SECONDS=3600 XELOADER_ENV='RECOMP_INTERP_STATS=1 RECOMP_VK_STATS=1 RECOMP_XSDK_GUEST_HW=0,3,1 RECOMP_GPU_PROF=1 RECOMP_PAD_SCRIPT=@game:\press360.pad' \
+  bash xbox360/scripts/push-xeloader.sh 'hdd:\Games\Morrowind Game of the Year\Default.xbe'
+python3 -I ~/AndroidStudioProjects/openmw-xenon/sources/xenosworks/xsdk/tools/net_log.py --out tmp/overnight/runs/<name> &
+python3 xbox360/scripts/xbdm.py run xeloader.xex
+```
+- The pad script starts New Game by itself.
+- The log after the relaunch is the file containing `quick reboot: running`.
+- Run logs: `tmp/overnight/runs/mw_prof1` to `mw_prof6`.
+
+**Other state (not JIT)**
+- **Windows build:** `xbeloader.exe` builds with clang-cl and runs interpreted at ~38 MIPS.
+  - Native compat-mode notes: `tmp/win_port/NATIVE_NOTES.md`.
+  - The JIT is not needed on Windows if native works.
+- **All-in-one build:** on the Theseus branch `allinone`.
+- **PC:** xbeloader runs games from XISO, folders and SMB.
+- **Conker freeze:** Conker from the SMB share froze on the PC at flip 8649, with one guest thread spinning. Not investigated.
+- **Log location bug:** xbeloader writes `xbox_kernel.log` into the game folder, which can be a NAS share. It should go to a local folder.
+
+
 ## 1. The goal
 
 Run original Xbox (x86) games on an RGH Xbox 360 (PowerPC, Xenon CPU). The test game is **Morrowind GOTY**.
