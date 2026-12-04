@@ -271,6 +271,14 @@ static void default_env(const char *name, const char *value)
         unsetenv(name);
 }
 
+/* RECOMP_LOG=quiet: the runtime's diagnostic chatter off (recomp_log.h).
+ * Read live here: the env files below may be what sets it. */
+static int log_quiet(void)
+{
+    const char *e = getenv("RECOMP_LOG");
+    return e && (!strcmp(e, "quiet") || !strcmp(e, "0"));
+}
+
 /* Per-game settings: xbeloader.env in the game directory (or the folder
  * above it, for extracts that keep a game/ subfolder), NAME=VALUE per line,
  * # comments. Read before the defaults below and never over a variable the
@@ -292,7 +300,7 @@ static int load_game_env_file(const char *dir, const char *pattern)
             for (end = eq; end > name && (end[-1] == ' ' || end[-1] == '\t'); ) *--end = 0;
             end = eq + 1 + strlen(eq + 1);
             while (end > eq + 1 && (end[-1] == '\n' || end[-1] == '\r' || end[-1] == ' ')) *--end = 0;
-            if (*name && setenv(name, eq + 1, 0) == 0)
+            if (*name && setenv(name, eq + 1, 0) == 0 && !log_quiet())
                 fprintf(stderr, "[xbeloader] %s: %s=%s\n", path, name, getenv(name));
         }
         fclose(f);

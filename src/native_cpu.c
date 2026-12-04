@@ -8,6 +8,7 @@
  */
 #define _GNU_SOURCE
 #include "native_cpu.h"
+#include "platform/recomp_log.h"
 
 #if !defined(__ORBIS__)
 #include <asm/ldt.h>
@@ -994,7 +995,7 @@ static int emulate_privileged(ucontext_t *uc)
     {
         static int shown;
         if (shown++ < 8)
-            fprintf(stderr, "[native] emulated privileged %02X %02X at 0x%08X\n",
+            RECOMP_VLOG("[native] emulated privileged %02X %02X at 0x%08X\n",
                     ip[0], ip[1], (uint32_t)g[REG_RIP]);
     }
     g[REG_RIP] += len;

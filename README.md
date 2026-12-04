@@ -100,6 +100,7 @@ Settings are environment variables (`RECOMP_*`). They're read from the real envi
 | `RECOMP_USB=0` | Disable the emulated controller |
 | `RECOMP_HOST_SHM=<file>` | No window; frames go to shared memory (used by [Theseus](https://github.com/Duron27/Theseus) to show games inside the dashboard) |
 | `RECOMP_INTERP_STATS=1` | Interpreter/JIT speed and per-thread stats |
+| `RECOMP_LOG=quiet` | Turn off the diagnostic logging (kernel call trace, file opens, heap, GPU reports, lock contention). Errors, crashes, missing files and the fps line still print. Debug switches still work when set. |
 
 Keyboard: Z/X/C/V = A/B/X/Y, Enter = Start, WASD/IJKL = sticks.
 
