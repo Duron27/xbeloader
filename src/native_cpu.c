@@ -1437,8 +1437,9 @@ typedef struct { volatile uint64_t key; volatile uint32_t n; } SpSlot;
 static SpSlot s_sp_guest[SP_SLOTS], s_sp_caller[SP_SLOTS], s_sp_host[SP_SLOTS], s_sp_thr[64];
 static volatile uint32_t s_sp_total, s_sp_in_guest, s_sp_dropped;
 static int s_sp_hz;
+static uint64_t s_sp_mod_lo;       /* this module's load base */
 
-static void sp_add(SpSlot *t, uint32_t slots, uint64_t key)
+static uint32_t sp_add(SpSlot *t, uint32_t slots, uint64_t key)
 {
     uint32_t h = (uint32_t)((key * 0x9E3779B97F4A7C15ull) >> 40) & (slots - 1), i;
     for (i = 0; i < 32; i++, h = (h + 1) & (slots - 1)) {
@@ -1446,10 +1447,11 @@ static void sp_add(SpSlot *t, uint32_t slots, uint64_t key)
         if (k == key || (k == 0 && __sync_bool_compare_and_swap(&t[h].key, 0, key))
                 || t[h].key == key) {
             __sync_fetch_and_add(&t[h].n, 1);
-            return;
+            return h;
         }
     }
     __sync_fetch_and_add(&s_sp_dropped, 1);
+    return 63;
 }
 
 static SpSlot s_sp_kcall[1024];
@@ -1471,7 +1473,10 @@ static void sp_on_prof(int sig, siginfo_t *si, void *ucv)
     const greg_t *g = (const greg_t *)uc->uc_mcontext.gregs;
     (void)sig; (void)si;
     __sync_fetch_and_add(&s_sp_total, 1);
-    sp_add(s_sp_thr, 64, (uint64_t)(uintptr_t)pthread_self());
+    /* The thread's slot (0-63) tags its loader samples, so the report can
+     * show each busy thread's own hotspots. Thread table keys stay put
+     * between reports (counts reset, keys do not), so the tag is stable. */
+    uint64_t tag = (uint64_t)sp_add(s_sp_thr, 64, (uint64_t)(uintptr_t)pthread_self()) << 56;
     if (native_ctx_is_guest(ucv)) {
         uint32_t eip = (uint32_t)g[REG_RIP], esp = (uint32_t)g[REG_RSP];
         __sync_fetch_and_add(&s_sp_in_guest, 1);
@@ -1482,7 +1487,15 @@ static void sp_on_prof(int sig, siginfo_t *si, void *ucv)
         if (esp >= 0x10000u && esp < 0x04000000u)
             sp_add(s_sp_caller, SP_SLOTS, (uint64_t)G32(esp) + 1);
     } else {
-        sp_add(s_sp_host, SP_SLOTS, (uint64_t)g[REG_RIP]);
+        uint64_t rip = (uint64_t)g[REG_RIP];
+        sp_add(s_sp_host, SP_SLOTS, tag | (rip & 0x00FFFFFFFFFFFFFFull));
+        /* Outside this module (a system library's syscall stub, a leaf):
+         * [rsp] is the return address into ours, which says who called. */
+        if (s_sp_mod_lo && (rip < s_sp_mod_lo || rip >= s_sp_mod_lo + 0x4000000u)) {
+            uint64_t ra = *(const uint64_t *)(uintptr_t)g[REG_RSP];
+            if (ra >= s_sp_mod_lo && ra < s_sp_mod_lo + 0x4000000u)
+                sp_add(s_sp_host, SP_SLOTS, tag | (1ull << 55) | (ra & 0x007FFFFFFFFFFFFFull));
+        }
     }
 }
 
@@ -1502,6 +1515,26 @@ static uint32_t sp_take(SpSlot *t, uint32_t slots, SpSlot *out)
     }
     qsort(out, n, sizeof *out, sp_cmp);
     return n;
+}
+
+/* The GPU thread's state (g_nv2a_gpu_state), sampled every ms by wall
+ * clock: ITIMER_PROF only sees threads on a CPU, and a GPU thread waiting
+ * on the PS4's GPU or on the title is the case to see. */
+static volatile uint32_t s_sp_gpu[32];
+static void *sp_gpu_sampler(void *arg)
+{
+    extern volatile int g_nv2a_gpu_state;
+    (void)arg;
+    for (;;) {
+        struct timespec d = { 0, 1000000 };
+        extern volatile int g_nv2a_pipe_busy;
+        int g = g_nv2a_gpu_state;
+        __sync_fetch_and_add(&s_sp_gpu[g < 0 ? 0 : g > 30 ? 30 : g], 1);
+        if (g_nv2a_pipe_busy)
+            __sync_fetch_and_add(&s_sp_gpu[31], 1);     /* the back-end thread, counted apart */
+        nanosleep(&d, NULL);
+    }
+    return NULL;
 }
 
 static void *sp_reporter(void *arg)
@@ -1526,11 +1559,36 @@ static void *sp_reporter(void *arg)
                 secs, total, s_sp_hz, total / (double)s_sp_hz / secs,
                 100.0 * guest / total, 100.0 * (total - guest) / total,
                 (void *)native_cpu_init, __sync_lock_test_and_set(&s_sp_dropped, 0));
-        n = sp_take(s_sp_thr, 64, tmp);
-        fprintf(stderr, "[SPROF]  threads:");
-        for (i = 0; i < n && i < 10; i++)
-            fprintf(stderr, " %llx=%.1f%%", (unsigned long long)tmp[i].key, 100.0 * tmp[i].n / total);
-        fprintf(stderr, "\n");
+        {
+            static SpSlot thr[64];
+            uint32_t tn = 0, j;
+            for (j = 0; j < 64; j++) {
+                uint32_t c = __sync_lock_test_and_set(&s_sp_thr[j].n, 0);
+                if (c) { thr[tn].key = j; thr[tn].n = c; tn++; }
+            }
+            qsort(thr, tn, sizeof *thr, sp_cmp);
+            fprintf(stderr, "[SPROF]  threads (slot=share):");
+            for (j = 0; j < tn && j < 10; j++)
+                fprintf(stderr, " t%u=%.1f%%", (unsigned)thr[j].key, 100.0 * thr[j].n / total);
+            fprintf(stderr, "\n");
+        }
+        {
+            static const char *names[32] = {
+                "idle", "walk", "flip held", "sync after walk", "4", "sync at release",
+                "sw method (ISR wait)", "7",
+                [10] = "vk submit", "vk readback", "vk texhash", "vk decode",
+                "vk refresh", "vk display", "vk flushsync" };
+            uint32_t c[32], sum = 0, j;
+            for (j = 0; j < 32; j++) { c[j] = __sync_lock_test_and_set(&s_sp_gpu[j], 0); sum += c[j]; }
+            if (sum) {
+                fprintf(stderr, "[SPROF]  GPU thread (wall):");
+                sum -= c[31];
+                for (j = 0; j < 31; j++)
+                    if (c[j]) fprintf(stderr, " %s=%.1f%%", names[j] ? names[j] : "?", 100.0 * c[j] / sum);
+                fprintf(stderr, "; back-end thread busy %.1f%%", 100.0 * c[31] / sum);
+                fprintf(stderr, "\n");
+            }
+        }
         n = sp_take(s_sp_guest, SP_SLOTS, tmp);
         for (i = 0; i < n && i < 25; i++)
             fprintf(stderr, "[SPROF]  title %08X %5.2f%%\n",
@@ -1549,9 +1607,11 @@ static void *sp_reporter(void *arg)
                         tmp[i].n, tmp[i].n / secs);
         }
         n = sp_take(s_sp_host, SP_SLOTS, tmp);
-        for (i = 0; i < n && i < 30; i++)
-            fprintf(stderr, "[SPROF]  loader %+lld %5.2f%%\n",
-                    (long long)(tmp[i].key - (uint64_t)(uintptr_t)native_cpu_init),
+        for (i = 0; i < n && i < 70; i++)
+            fprintf(stderr, "[SPROF]  loader t%u %s%+lld %5.2f%%\n", (unsigned)(tmp[i].key >> 56),
+                    (tmp[i].key >> 55) & 1 ? "via " : "",
+                    (long long)((tmp[i].key & 0x007FFFFFFFFFFFFFull)
+                                - ((uint64_t)(uintptr_t)native_cpu_init & 0x007FFFFFFFFFFFFFull)),
                     100.0 * tmp[i].n / total);
         fflush(stderr);
     }
@@ -1567,6 +1627,13 @@ static void sample_prof_start(void)
     if (!e || !*e || !strcmp(e, "0"))
         return;
     s_sp_hz = atoi(e) > 1 ? atoi(e) : 1000;
+    {
+        Dl_info di;
+        if (dladdr((void *)native_cpu_init, &di) && di.dli_fbase)
+            s_sp_mod_lo = (uint64_t)(uintptr_t)di.dli_fbase;
+        else    /* PS4: no dladdr; native_cpu_init sits near the text start */
+            s_sp_mod_lo = ((uint64_t)(uintptr_t)native_cpu_init - 0x100000u) & ~0xFFFFull;
+    }
     memset(&sa, 0, sizeof sa);
     sa.sa_sigaction = sp_on_prof;
     sa.sa_flags = SA_SIGINFO | SA_RESTART;
@@ -1577,6 +1644,8 @@ static void sample_prof_start(void)
     }
     s_sp_on = 1;
     if (pthread_create(&th, NULL, sp_reporter, NULL) == 0)
+        pthread_detach(th);
+    if (pthread_create(&th, NULL, sp_gpu_sampler, NULL) == 0)
         pthread_detach(th);
     memset(&it, 0, sizeof it);
     it.it_interval.tv_usec = it.it_value.tv_usec = 1000000 / s_sp_hz;

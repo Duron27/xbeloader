@@ -128,7 +128,7 @@ static unsigned s_jit_next, s_jit_serving;
 static volatile int s_jit_waiters;
 static int s_jit_fair = -1, s_jl_state;
 static const void *s_jl_owner;
-static uint64_t s_jl_turn0, s_jl_until, s_jit_quantum_ns, s_jit_reserve_ns;
+static uint64_t s_jl_turn0, s_jl_until, s_jit_quantum_ns, s_jit_reserve_ns, s_jit_spin_ns;
 static __thread char t_jl_token;    /* its address names the thread */
 static __thread int t_jl_retook;    /* took the lock back from a reservation */
 static __thread int t_jit_held;     /* this thread currently holds s_jit_lock */
@@ -144,6 +144,10 @@ static void jit_lock(void)
         const char *r = getenv("RECOMP_JIT_RESERVE_US");
         s_jit_quantum_ns = (q && *q ? strtoull(q, NULL, 10) : 1000) * 1000ull;
         s_jit_reserve_ns = (r && *r ? strtoull(r, NULL, 10) : 200) * 1000ull;
+        {
+            const char *sp = getenv("RECOMP_JIT_SPIN_US");
+            s_jit_spin_ns = (sp && *sp ? strtoull(sp, NULL, 10) : 200) * 1000ull;
+        }
         s_jit_fair = !(e && e[0] == '0');
     }
     pthread_mutex_lock(&s_jit_lock);
@@ -168,6 +172,40 @@ static void jit_lock(void)
             }
             if (me == s_jit_serving && s_jl_state == JL_FREE)
                 break;
+            /* Next in line (or already served, the lock about to be free):
+             * spin a while with the mutex let go before sleeping. Sampled on
+             * the 360, the lock sat free with a waiter 50-60% of the time:
+             * the cond-var wake took longer than the turns it was waiting
+             * for. Only one guest thread runs at a time, so the spinning
+             * hardware thread had nothing else to do. RECOMP_JIT_SPIN_US
+             * (default 200; 0 = always sleep). */
+            if (s_jit_spin_ns && (me == s_jit_serving || me == s_jit_serving + 1)) {
+                uint64_t t_end = jl_now() + s_jit_spin_ns;
+                unsigned k = 0;
+                pthread_mutex_unlock(&s_jit_lock);
+                for (;;) {
+                    unsigned sv = __atomic_load_n(&s_jit_serving, __ATOMIC_ACQUIRE);
+                    int st = __atomic_load_n(&s_jl_state, __ATOMIC_ACQUIRE);
+                    if ((me == sv && st == JL_FREE)
+                        || (st == JL_RESERVED && me == sv + 1))
+                        break;
+                    if (me != sv && me != sv + 1)
+                        break;
+                    if ((++k & 63u) == 0 && jl_now() >= t_end)
+                        break;
+#if defined(__XSDK__) || defined(__powerpc__) || defined(__PPC__)
+                    __asm__ volatile("or 1,1,1\n\tor 2,2,2" ::: "memory");  /* low then normal SMT priority */
+#elif defined(__x86_64__) || defined(__i386__)
+                    __asm__ volatile("pause" ::: "memory");
+#endif
+                }
+                pthread_mutex_lock(&s_jit_lock);
+                if (me == s_jit_serving && s_jl_state == JL_FREE)
+                    break;
+                if (!(s_jl_state == JL_RESERVED && me == s_jit_serving + 1)
+                    && jl_now() < t_end)
+                    continue;
+            }
             if (me == s_jit_serving + 1) {
                 /* next in line: watch the holder's reservation, which is made
                  * without waking anyone */
@@ -340,6 +378,96 @@ static void jit_setup(void)
 #endif
 }
 
+/* ── Critical-section fast path (RECOMP_CS_MODE=guest) ──────
+ * The same as the PS4 native loader's (native_cpu.c, cs_emit_enter/leave):
+ * RtlEnterCriticalSection and RtlLeaveCriticalSection on a guest-bytes lock
+ * that is free, or already this thread's, or released with nobody waiting,
+ * are done here on the guest's RTL_CRITICAL_SECTION and the guest goes on
+ * without leaving the run loop -- no bridge call, no JIT lock handoff.
+ * Anything else (a wait, a wake, an unannounced lock) goes to the kernel as
+ * before. Byte for byte what kernel_rtl.c's guest mode does on those paths;
+ * the owner is the same g_fs_base it uses. */
+unsigned xbox_kernel_slot_ordinal(int slot);
+int xbox_cs_guest_mode(void);
+static int s_cs_fast = -1;
+static uint32_t s_cs_enter_slot = ~0u, s_cs_leave_slot = ~0u;
+
+static void cs_fast_setup(void)
+{
+    uint32_t i;
+    const char *e = getenv("RECOMP_CS_FAST");
+    if (!xbox_cs_guest_mode() || (e && e[0] == '0')) {
+        s_cs_fast = 0;
+        return;
+    }
+    for (i = 0; i < 512; i++) {
+        unsigned o = xbox_kernel_slot_ordinal((int)i);
+        if (o == 277) s_cs_enter_slot = i;
+        if (o == 294) s_cs_leave_slot = i;
+    }
+    s_cs_fast = 1;
+    fprintf(stderr, "[interp] critical-section fast path on (slots %u/%u)\n",
+            s_cs_enter_slot, s_cs_leave_slot);
+}
+
+/* 1: done, the guest continues at its return address. */
+static int cs_fast(X86 *c)
+{
+    uint32_t slot, esp, va, me;
+    uint8_t *g, *lock, *rec, *owner;
+    if (c->eip < INTERP_KWIN_BASE || c->eip == INTERP_RETURN_VA)
+        return 0;
+    if (s_cs_fast < 0)
+        cs_fast_setup();
+    if (!s_cs_fast)
+        return 0;
+    slot = (c->eip - INTERP_KWIN_BASE) / 4u;
+    if (slot != s_cs_enter_slot && slot != s_cs_leave_slot)
+        return 0;
+    me = g_fs_base;
+    esp = c->r[X86_ESP];
+    va = G32(esp + 4);
+    if (!me || va < 0x10000u || va >= 0xF0000000u)
+        return 0;
+    g = (uint8_t *)XBOX_VA8(va);
+    if (xbox_le32(g) != 0x00040001u)                /* CS_GUEST_MARKER */
+        return 0;
+    lock = g + 0x10; rec = g + 0x14; owner = g + 0x18;
+    if (slot == s_cs_enter_slot) {
+        if (xbox_atomic_cas32(lock, 0xFFFFFFFFu, 0) == 0xFFFFFFFFu) {
+            xbox_st_le32(owner, me);
+            xbox_st_le32(rec, 1);
+        } else if (xbox_le32(owner) == me) {
+            xbox_atomic_add32(lock, 1);
+            xbox_st_le32(rec, xbox_le32(rec) + 1);
+        } else {
+            return 0;                               /* contended: wait in the kernel */
+        }
+    } else {
+        uint32_t n;
+        if (xbox_le32(owner) != me)
+            return 0;
+        n = xbox_le32(rec);
+        if (n > 1) {
+            xbox_st_le32(rec, n - 1);
+            xbox_atomic_add32(lock, 0xFFFFFFFFu);
+        } else if (n == 1) {
+            xbox_st_le32(owner, 0);
+            xbox_st_le32(rec, 0);
+            if (xbox_atomic_cas32(lock, 0, 0xFFFFFFFFu) != 0) {
+                xbox_st_le32(owner, me);            /* a waiter: the kernel wakes it */
+                xbox_st_le32(rec, 1);
+                return 0;
+            }
+        } else {
+            return 0;
+        }
+    }
+    c->eip = G32(esp);
+    c->r[X86_ESP] = esp + 8;                        /* return address + the argument */
+    return 1;
+}
+
 static void stall_where(X86 *c, int where);
 static uint64_t stall_now(void);
 static void stall_hold(X86 *c, uint64_t ns);
@@ -394,7 +522,11 @@ static X86Stop run_slice(X86 *c, uint64_t n)
         jit_lock();
         stall_where(c, 4);
         t0 = stall_now();
-        s = jit_run(c, n);
+        {
+            unsigned k = 0;
+            do s = jit_run(c, n);
+            while (s == X86_STOP_KERNEL && ++k < 256 && cs_fast(c));
+        }
         stall_hold(c, stall_now() - t0);
         t_wait_ns += t0 - w0;
         stall_wait(c, t0 - w0);
@@ -418,6 +550,12 @@ static X86Stop run_slice(X86 *c, uint64_t n)
 #else
 #define run_slice x86_run
 #endif
+
+/* RECOMP_SAMPLE_PROF (sp_reporter): kernel calls by thunk slot */
+#define SP_KSLOTS 512
+static volatile uint32_t s_sp_kcount[SP_KSLOTS];
+static volatile uint32_t s_sp_lock[3][2];   /* JIT lock state x anyone waiting */
+static int s_sp_on;
 
 typedef struct InterpThread InterpThread;
 struct InterpThread {
@@ -637,6 +775,8 @@ static void kernel_call(InterpThread *t)
     fn = recomp_lookup_kernel(slot_va);
     t->kslot = (slot_va - 0xFE000000u) / 4u;
     t->where = 2;
+    if (s_sp_on && t->kslot < SP_KSLOTS)
+        __sync_fetch_and_add(&s_sp_kcount[t->kslot], 1);
     if (fn) {
         fn();
     } else {
@@ -725,6 +865,12 @@ static void *stall_sampler(void *arg)
             e->kslot = t->kslot; e->eip = t->cpu.eip;
             { extern volatile int g_nv2a_gpu_state; int g = g_nv2a_gpu_state; e->gpu = (uint8_t)(g < 0 ? 0 : g > 31 ? 31 : g); }
         }
+#if defined(__XSDK__) || defined(__ORBIS__)
+        if (s_sp_on) {
+            int st = s_jl_state;
+            __sync_fetch_and_add(&s_sp_lock[st >= 0 && st < 3 ? st : 0][s_jit_waiters > 0], 1);
+        }
+#endif
         nanosleep(&d, NULL);
     }
     return NULL;
@@ -821,13 +967,116 @@ void xbox_stall_report(double t0_s, double t1_s)
     fprintf(stderr, "\n");
 }
 
+/* ── RECOMP_SAMPLE_PROF: where the time goes, every 10 s ─────
+ *
+ * The same switch and [SPROF] lines as the PS4 native loader's, from the
+ * stall sampler's ring: every guest thread is sampled each millisecond, so
+ * this is wall time -- a thread blocked in KeWaitForSingleObject shows up
+ * there, which is the point. Per thread: share in guest code, JIT code,
+ * waiting for the JIT, translating, and in kernel calls by ordinal; the
+ * hottest guest EIPs; and kernel calls per second by ordinal. */
+unsigned xbox_kernel_slot_ordinal(int slot);
+
+static void *sp_reporter(void *arg)
+{
+    enum { NE = 4096 };
+    static uint32_t ekey[NE], ecnt[NE];
+    uint32_t last = 0;
+    uint64_t t_last = now_ns();
+    (void)arg;
+    for (;;) {
+        struct timespec d = { 10, 0 };
+        uint32_t head, i, k, total = 0;
+        unsigned per[STALL_THREADS][5], kord[STALL_THREADS][6], kn[STALL_THREADS][6];
+        uint64_t now;
+        double secs;
+        nanosleep(&d, NULL);
+        head = s_shead;
+        now = now_ns();
+        secs = (now - t_last) / 1e9;
+        t_last = now;
+        memset(per, 0, sizeof per); memset(kord, 0, sizeof kord); memset(kn, 0, sizeof kn);
+        memset(ekey, 0, sizeof ekey); memset(ecnt, 0, sizeof ecnt);
+        if (head - last > STALL_RING)
+            last = head - STALL_RING;
+        for (i = last; i != head; i++) {
+            const StallSample *e = &s_sring[i & (STALL_RING - 1)];
+            unsigned w = e->where < 5 ? e->where : 0, sid = e->sid;
+            if (sid >= STALL_THREADS)
+                continue;
+            total++;
+            per[sid][w]++;
+            if (w == 2) {
+                unsigned ord = xbox_kernel_slot_ordinal((int)e->kslot);
+                for (k = 0; k < 6 && kn[sid][k] && kord[sid][k] != ord; k++) ;
+                if (k < 6) { kord[sid][k] = ord; kn[sid][k]++; }
+            } else if (w == 0 || w == 4) {
+                uint32_t h = (e->eip * 2654435761u) >> 20 & (NE - 1), j;
+                for (j = 0; j < 16; j++, h = (h + 1) & (NE - 1))
+                    if (ekey[h] == e->eip + 1 || !ekey[h]) { ekey[h] = e->eip + 1; ecnt[h]++; break; }
+            }
+        }
+        last = head;
+        if (!total)
+            continue;
+        fprintf(stderr, "[SPROF] %.1f s: %u samples over %d guest threads (wall time:"
+                " each thread every ms)\n", secs, total, s_nsthreads);
+        for (i = 0; i < (uint32_t)s_nsthreads && i < STALL_THREADS; i++) {
+            unsigned n = per[i][0] + per[i][1] + per[i][2] + per[i][3] + per[i][4];
+            if (!n)
+                continue;
+            fprintf(stderr, "[SPROF]  t%u (%08X): guest %.0f%% jit %.0f%% jitwait %.0f%%"
+                    " xlate %.0f%% kernel %.0f%%", i, s_sthreads[i]->first_va,
+                    100.0 * per[i][0] / n, 100.0 * per[i][4] / n, 100.0 * per[i][1] / n,
+                    100.0 * per[i][3] / n, 100.0 * per[i][2] / n);
+            for (k = 0; k < 6 && kn[i][k]; k++)
+                fprintf(stderr, " ord%u=%.0f%%", kord[i][k], 100.0 * kn[i][k] / n);
+            fprintf(stderr, "\n");
+        }
+        for (k = 0; k < 20; k++) {
+            uint32_t best = 0, j;
+            for (j = 1; j < NE; j++) if (ecnt[j] > ecnt[best]) best = j;
+            if (!ecnt[best]) break;
+            fprintf(stderr, "[SPROF]  title %08X %5.2f%%\n", ekey[best] - 1, 100.0 * ecnt[best] / total);
+            ecnt[best] = 0;
+        }
+        {
+            uint32_t kc[SP_KSLOTS], ksum = 0, j;
+            for (j = 0; j < SP_KSLOTS; j++) { kc[j] = __sync_lock_test_and_set(&s_sp_kcount[j], 0); ksum += kc[j]; }
+            fprintf(stderr, "[SPROF]  kernel calls: %u (%.0f/s)\n", ksum, ksum / secs);
+            {
+                uint32_t L[3][2], ls = 0, a, w;
+                for (a = 0; a < 3; a++) for (w = 0; w < 2; w++) { L[a][w] = __sync_lock_test_and_set(&s_sp_lock[a][w], 0); ls += L[a][w]; }
+                if (ls)
+                    fprintf(stderr, "[SPROF]  JIT lock (wall): held %.0f%% (waiters %.0f%%), reserved %.0f%% (waiters %.0f%%),"
+                            " free %.0f%% (waiters %.0f%%)\n",
+                            100.0 * (L[1][0] + L[1][1]) / ls, 100.0 * L[1][1] / ls,
+                            100.0 * (L[2][0] + L[2][1]) / ls, 100.0 * L[2][1] / ls,
+                            100.0 * (L[0][0] + L[0][1]) / ls, 100.0 * L[0][1] / ls);
+            }
+            for (k = 0; k < 15; k++) {
+                uint32_t best = 0;
+                for (j = 1; j < SP_KSLOTS; j++) if (kc[j] > kc[best]) best = j;
+                if (!kc[best]) break;
+                fprintf(stderr, "[SPROF]  kcall ord %u: %u (%.0f/s)\n",
+                        xbox_kernel_slot_ordinal((int)best), kc[best], kc[best] / secs);
+                kc[best] = 0;
+            }
+        }
+        fflush(stderr);
+    }
+    return NULL;
+}
+
 static void stall_register(InterpThread *t)
 {
     static int on = -1;
     static pthread_mutex_t m = PTHREAD_MUTEX_INITIALIZER;
     if (on < 0) {
         const char *e = getenv("RECOMP_STALL_PROF");
-        on = e && e[0] == '1';
+        const char *sp = getenv("RECOMP_SAMPLE_PROF");
+        s_sp_on = sp && sp[0] && strcmp(sp, "0") != 0;
+        on = (e && e[0] == '1') || s_sp_on;
     }
     if (!on)
         return;
@@ -835,8 +1084,13 @@ static void stall_register(InterpThread *t)
     if (!s_sring) {
         pthread_t th;
         s_sring = (StallSample *)calloc(STALL_RING, sizeof *s_sring);
-        if (s_sring)
+        if (s_sring) {
             pthread_create(&th, NULL, stall_sampler, NULL);
+            if (s_sp_on) {
+                pthread_create(&th, NULL, sp_reporter, NULL);
+                fprintf(stderr, "[SPROF] sampling every guest thread each ms, report every 10 s\n");
+            }
+        }
     }
     if (s_nsthreads < STALL_THREADS) {
         t->sid = s_nsthreads;
@@ -957,6 +1211,10 @@ static void run_level(InterpThread *t)
         case X86_STOP_KERNEL:
             if (c->eip == INTERP_RETURN_VA)
                 return;
+#if defined(__XSDK__) || defined(__ORBIS__)
+            if (cs_fast(c))
+                continue;
+#endif
 #if defined(__ORBIS__)
             if (s_jit) {
                 uint32_t slot = (c->eip - INTERP_KWIN_BASE) / 4u;
