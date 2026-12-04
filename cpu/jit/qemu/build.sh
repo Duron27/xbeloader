@@ -4,7 +4,7 @@
 #   ./build.sh out.elf file.c... [-DFOO ...]
 set -e
 here="$(cd "$(dirname "$0")" && pwd)"
-P="$here/../../../tmp/ppc750/sysroot"
+P="$here/../../../../tmp/ppc750/sysroot"
 inc="-nostdinc -isystem $here/include -isystem $P/powerpc-xsdk-elf/include -isystem $HOME/xsdk-gcc/lib/gcc/powerpc-xsdk-elf/15.3.0/include"
 out="$1"; shift
 objs=""

@@ -35,9 +35,9 @@ Claude did a day of console work after this handoff was written. What changed an
 **Run recipe used today**
 ```
 XELOADER_SECONDS=3600 XELOADER_ENV='RECOMP_INTERP_STATS=1 RECOMP_VK_STATS=1 RECOMP_XSDK_GUEST_HW=0,3,1 RECOMP_GPU_PROF=1 RECOMP_PAD_SCRIPT=@game:\press360.pad' \
-  bash xbox360/scripts/push-xeloader.sh 'hdd:\Games\Morrowind Game of the Year\Default.xbe'
+  bash xbeloader/scripts/push-xeloader.sh 'hdd:\Games\Morrowind Game of the Year\Default.xbe'
 python3 -I ~/AndroidStudioProjects/openmw-xenon/sources/xenosworks/xsdk/tools/net_log.py --out tmp/overnight/runs/<name> &
-python3 xbox360/scripts/xbdm.py run xeloader.xex
+python3 xbeloader/scripts/xbdm.py run xeloader.xex
 ```
 - The pad script starts New Game by itself.
 - The log after the relaunch is the file containing `quick reboot: running`.
@@ -66,15 +66,14 @@ The task is to find out why those frames are slow and make them fast, in a way t
 ```
 360_OS/
 ├── xbeloader/   the program. src/interp_cpu.c runs guest x86 with the interpreter + JIT;
-│                builds the 360 XEX (bin/xbeloader-interp.xex, uploaded as xeloader.xex)
-├── xboxrecomp/  the runtime: Xbox kernel, NV2A GPU (Vulkan), APU, USB (branch 360os-work)
-└── xbox360/
-    ├── core/    portable x86 interpreter (x86.c, x86_fpu.c, x86_sse.c)
-    ├── jit/     jit.c = the x86 → PowerPC JIT (this file's subject), jit_test.c, qemu/
-    └── scripts/ push-xeloader.sh, xbdm.py, shot360.py
+│   │            builds the 360 XEX (bin/xbeloader-interp.xex, uploaded as xeloader.xex)
+│   ├── cpu/core/  portable x86 interpreter (x86.c, x86_fpu.c, x86_sse.c)
+│   ├── cpu/jit/   jit.c = the x86 → PowerPC JIT (this file's subject), jit_test.c, qemu/
+│   └── scripts/   push-xeloader.sh, xbdm.py, shot360.py
+└── xboxrecomp/  the runtime: Xbox kernel, NV2A GPU (Vulkan), APU, USB (branch 360os-work)
 ```
 
-Repos: github.com/Duron27/{xbeloader,xbox360,xboxrecomp} (push over SSH; run `ssh-add ~/.ssh/id_rsa` first if it fails).
+Repos: github.com/Duron27/{xbeloader,xboxrecomp} (push over SSH; run `ssh-add ~/.ssh/id_rsa` first if it fails).
 
 ### JIT design (top of jit.c has the full comment)
 - **GPRs:** x86 eax..edi live in r20–r27. Flags are lazy (r16–r19).
@@ -94,7 +93,7 @@ Repos: github.com/Duron27/{xbeloader,xbox360,xboxrecomp} (push over SSH; run `ss
 
 ```sh
 # PC tests under qemu-ppc (big-endian PowerPC), ~35 s, all checks in parallel:
-cd 360_OS/xbox360 && jit/qemu/check.sh
+cd 360_OS/xbeloader && cpu/jit/qemu/check.sh
 #   want: every "jit_test fuzz ... 0 failures", "jit_test vec: 11864 vectors, 0 failures",
 #   chain round 2 eax 34000, x87 single bits line
 JIT_FAST_FP=1 jit/qemu/check.sh     # fast-FP mode: x87sgl reports WRONG and ~10 vec
@@ -112,8 +111,8 @@ python3 -I ~/AndroidStudioProjects/openmw-xenon/sources/xenosworks/xsdk/tools/ne
     --out tmp/console/net_log --seconds 400 &          # live log over UDP 7371
 XENON_NO_REBOOT=1 XELOADER_SECONDS=160 \
 XELOADER_ENV="RECOMP_INTERP_STATS=1 RECOMP_STALL_PROF=1 RECOMP_VK_STATS=1" \
-  bash xbox360/scripts/push-xeloader.sh 'hdd:\Games\Morrowind Game of the Year\Default.xbe'
-python3 xbox360/scripts/xbdm.py run xeloader.xex
+  bash xbeloader/scripts/push-xeloader.sh 'hdd:\Games\Morrowind Game of the Year\Default.xbe'
+python3 xbeloader/scripts/xbdm.py run xeloader.xex
 ```
 
 **Console quirks:**
@@ -171,17 +170,17 @@ and then whatever is in `$XELOADER_ENV`. The run exits by itself after `XELOADER
 - `<game>` is a folder under `360_OS/OG XboX/Games` and gets uploaded with `--with-game`. **Never upload Morrowind this way**; use its console path.
 - Without `XENON_NO_REBOOT=1` it first reboots to Aurora over XBDM. This often leads to a black-screen launch.
 
-**openxbdm** (debug monitor, TCP 730), via `xbox360/scripts/xbdm.py`:
+**openxbdm** (debug monitor, TCP 730), via `xbeloader/scripts/xbdm.py`:
 ```sh
-python3 xbox360/scripts/xbdm.py run xeloader.xex      # magicboot Hdd:\Games\OG XboX\xeloader.xex
-python3 xbox360/scripts/xbdm.py reboot                # back to Aurora
-python3 xbox360/scripts/xbdm.py cmd "<xbdm command>"  # raw command, prints the reply
+python3 xbeloader/scripts/xbdm.py run xeloader.xex      # magicboot Hdd:\Games\OG XboX\xeloader.xex
+python3 xbeloader/scripts/xbdm.py reboot                # back to Aurora
+python3 xbeloader/scripts/xbdm.py cmd "<xbdm command>"  # raw command, prints the reply
 ```
 - XBDM paths use `Hdd:`, not `Hdd1`.
 - `getfile` returns "access denied", so pull files over FTP.
 - `run` replies `200- OK` when the launch was accepted. That doesn't mean it started. Watch the net_log for `[jit] x86 -> PowerPC JIT on`. If nothing arrives within ~30 s, it's the black screen: have the user reboot by hand and run `xbdm.py run` again (no re-upload needed).
 
-**Screenshot:** `python3 xbox360/scripts/shot360.py [out.png]` (default `tmp/console/shot.png`). It only captures the top 240 rows of the 1280-wide front buffer.
+**Screenshot:** `python3 xbeloader/scripts/shot360.py [out.png]` (default `tmp/console/shot.png`). It only captures the top 240 rows of the 1280-wide front buffer.
 
 **Live log:** the console sends each log line over UDP to the PC named in `net_log.txt` (written by the push script), port 7371. `net_log.py` writes one file per run in `tmp/console/net_log/`.
 

@@ -1,6 +1,6 @@
 /*
  * interp_cpu.c - run an XBE's x86 code in the portable interpreter
- * (xbox360/core/x86.c) on the xboxrecomp runtime. Same interface as
+ * (cpu/core/x86.c) on the xboxrecomp runtime. Same interface as
  * native_cpu.c (native_cpu.h), so main.c and the runtime cannot tell the two
  * apart; build with -DXBELOADER_CPU=interp.
  *
@@ -91,7 +91,7 @@ extern uint32_t xbox_VblankCount(void);
 
 #if defined(__XSDK__) || defined(__ORBIS__)
 /* Xbox 360 (x86 -> PowerPC JIT) and PS4 (x86-32 -> x86-64 JIT): guest code
- * runs on xbox360/jit, handing any unhandled instruction to the interpreter.
+ * runs on cpu/jit, handing any unhandled instruction to the interpreter.
  * One guest thread at a time inside it (s_jit_lock); slices end at kernel
  * calls, so a thread holds it for at most INTERP_SLICE instructions.
  * RECOMP_JIT=0: interpreter only. */

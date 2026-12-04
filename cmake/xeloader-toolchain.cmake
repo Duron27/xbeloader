@@ -2,7 +2,7 @@
 # libraries openmw-xenon built (SDL2/SDL3, vulkan4xenon, glslang-xenon),
 # with the runtime in its guest-address-table model.
 #
-#   cmake -B build-xsdk -DCMAKE_TOOLCHAIN_FILE=../xbox360/cmake/xeloader-toolchain.cmake
+#   cmake -B build-xsdk -DCMAKE_TOOLCHAIN_FILE=cmake/xeloader-toolchain.cmake
 set(OPENMW_XENON "$ENV{HOME}/AndroidStudioProjects/openmw-xenon" CACHE PATH "openmw-xenon checkout (its xsdk and console libraries)")
 include("${OPENMW_XENON}/cmake/xenon-toolchain.cmake")
 list(APPEND CMAKE_TRY_COMPILE_PLATFORM_VARIABLES OPENMW_XENON)

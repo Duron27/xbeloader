@@ -11,7 +11,7 @@ out="${TMPDIR:-/tmp}/jt.$$.elf"
 jit/qemu/build.sh "$out" jit/jit_test.c "$src" core/x86.c core/x86_fpu.c core/x86_sse.c core/x86_vec.c core/guest.c \
 	-Icore -Ijit -DJIT_QEMU -ffp-contract=off
 {
-	echo "vec build-host/x86vec.bin"
+	echo "vec ${XB_VECS:-../build/x86vec.bin}"
 	echo "chain"
 	echo "x87sgl"
 	seq 1 "$seeds" | sed "s/^/fuzz $per /"

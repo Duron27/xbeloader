@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Minimal openxbdm (port 730) client.
   xbdm.py cmd "<command>"          send one command, print the reply
-  xbdm.py run [name.xex]           magicboot Hdd1\\Games\\OG XboX\\<name> (default xbox360.xex)
+  xbdm.py run [name.xex]           magicboot Hdd1\\Games\\OG XboX\\<name> (default xeloader.xex)
   xbdm.py reboot                   magicboot with no title: back to the dashboard (Aurora)
 XENON_HOST overrides the console address (default 192.168.1.65)."""
 import os, socket, sys
@@ -41,4 +41,4 @@ if __name__ == "__main__":
     elif sys.argv[1] == "reboot":
         print("\n".join(x.cmd("magicboot")))
     elif sys.argv[1] == "run":
-        print("\n".join(x.cmd(f'magicboot title="{DIR}\\{sys.argv[2] if len(sys.argv) > 2 else "xbox360.xex"}" directory="{DIR}\\"')))
+        print("\n".join(x.cmd(f'magicboot title="{DIR}\\{sys.argv[2] if len(sys.argv) > 2 else "xeloader.xex"}" directory="{DIR}\\"')))

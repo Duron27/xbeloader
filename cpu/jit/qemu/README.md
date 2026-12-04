@@ -17,7 +17,7 @@ which qemu-ppc (32-bit CPUs only) can't run. So:
 - `build.sh out.elf a.c b.c -Idir -DX` compiles and links one program.
 
 Check: `build.sh replay.elf ../../host/x86_replay.c ../../core/{x86,x86_fpu,x86_sse,x86_vec,guest}.c -I../../core -ffp-contract=off`
-then `qemu-ppc replay.elf ../../build-host/x86vec.bin` -> 11864 vectors, 0 failures.
+then `qemu-ppc replay.elf ../../../build/x86vec.bin` -> 11864 vectors, 0 failures.
 
 JIT code must use only 32-bit PowerPC instructions (qemu-ppc rejects 64-bit
 ones), keep addresses clean with `rlwinm` (it clears the upper word in the

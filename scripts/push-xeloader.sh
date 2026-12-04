@@ -43,7 +43,7 @@ echo "xeloader.xex md5 $(md5sum "$xex" | cut -c1-8)"
 # A running title keeps the XEX open and the upload hangs: back to the
 # dashboard first (XENON_NO_REBOOT=1 skips it), then wait for FTP.
 if [ -z "${XENON_NO_REBOOT:-}" ]; then
-	python3 "$root/xbox360/scripts/xbdm.py" reboot >/dev/null 2>&1 || true
+	python3 "$root/xbeloader/scripts/xbdm.py" reboot >/dev/null 2>&1 || true
 	for i in $(seq 1 30); do
 		sleep 2
 		curl -s -m 3 --user "$login" "ftp://$host/" >/dev/null && break

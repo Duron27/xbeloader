@@ -1,7 +1,7 @@
 /*
  * jit_x64.c - x86-32 -> x86-64 JIT compiler for PS4 (Orbis) and Linux x86-64.
  *
- * Implements the xbox360/jit/jit.h interface as a drop-in replacement for
+ * Implements the cpu/jit/jit.h interface as a drop-in replacement for
  * x86_run(). Translates guest x86-32 basic blocks directly into native x86-64
  * instructions with hardware RFLAGS and all 8 guest GPRs live in host registers:
  *
