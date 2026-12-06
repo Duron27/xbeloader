@@ -38,6 +38,7 @@
 #include "xbox_memory_layout.h"
 #include "native_cpu.h"
 #include "xiso.h"
+#include "platform/host_smb.h"
 #ifdef XBOXRECOMP_HAS_XISO
 #include <fcntl.h>
 #include <strings.h>
@@ -623,7 +624,11 @@ static int mount_image_in(const char *path, char *out, size_t n)
         if (xiso_is_image(buf)) {
             const char *rest = path + strlen(buf);
             while (*rest == '/') rest++;
-            if (!realpath(buf, real) || xiso_mount(real) != 0) {
+            if (hsmb_is_url(buf))
+                snprintf(real, sizeof real, "%s", buf);   /* a share: no local path */
+            else if (!realpath(buf, real))
+                real[0] = 0;
+            if (!real[0] || xiso_mount(real) != 0) {
                 fprintf(stderr, "xbeloader: cannot mount the disc image %s\n", buf);
                 return -1;
             }
@@ -869,18 +874,95 @@ int sceKernelDebugOutText(int channel, const char *text, ...);
 
 #define PS4_LAUNCH_DIR "/data/xbeloader"
 static char s_ps4_next[1024];
+static char s_ps4_hand[1024];
+/* This program, for a quick reboot; and the front end to return to when the
+ * game ends, empty when started on its own. Inside Theseus's package the
+ * loader's stub is /app0/xbeloader.bin and Theseus is /app0/eboot.bin. */
+static char s_ps4_self[256] = "/app0/eboot.bin";
+static char s_ps4_return[256];
+/* The hand-off's KEY=VALUE settings (RECOMP_XBOX_ROOT: saves and the share
+ * login are under it), one a line, carried through a quick reboot. */
+static char s_ps4_env[2048];
 
+/* A quick reboot: the next image, its launch page, and (the hand-off being
+ * gone by then) this program, the front end and the hand-off's settings, in
+ * next.txt. Without the settings a game's second XBE (Morrowind's, on
+ * loading into the world) ran on the loader's own folder, and its share
+ * had no login. */
 static void ps4_relaunch(const char *xbe, const char *page_file)
 {
     FILE *f = fopen(PS4_LAUNCH_DIR "/next.txt", "w");
     if (f) {
-        fprintf(f, "%s\n%s\n", xbe, page_file ? page_file : "");
+        fprintf(f, "%s\n%s\n%s\n%s\n%s", xbe, page_file ? page_file : "",
+                s_ps4_self, s_ps4_return, s_ps4_env);
         fclose(f);
     }
     fflush(NULL);
-    sceSystemServiceLoadExec("/app0/eboot.bin", NULL);
+    sceSystemServiceLoadExec(s_ps4_self, NULL);
     _exit(1);
 }
+
+/* The game ended (its own quit, HalReturnToFirmware): back to the front end
+ * that started it. */
+static void ps4_return(int code)
+{
+    fprintf(stderr, "[xbeloader] game ended (%d): back to %s\n", code, s_ps4_return);
+    remove(PS4_LAUNCH_DIR "/next.txt");
+    fflush(NULL);
+    sceSystemServiceLoadExec(s_ps4_return, NULL);
+    _exit(1);
+}
+
+/* A front end's hand-off (Theseus, xbox_embed.cpp): PS4_LAUNCH_DIR/launch.cfg
+ * in xbeloader.cfg's form -- the image on the first line, KEY=VALUE lines
+ * after (RECOMP_XBOX_ROOT, and XBELOADER_SELF / XBELOADER_RETURN, the
+ * programs to restart for a quick reboot and when the game ends). Read once:
+ * a crash then starts xbeloader on its own cfg, not the same game again.
+ * The 360 is to take the same lines as xsdk launch data. */
+static const char *ps4_take_handoff(void)
+{
+    const char *p = PS4_LAUNCH_DIR "/launch.cfg";
+    FILE *f = fopen(p, "r");
+    char line[1024];
+
+    if (!f)
+        return NULL;
+    while (fgets(line, sizeof line, f)) {
+        char *eq;
+        line[strcspn(line, "\r\n")] = 0;
+        if (!line[0] || line[0] == '#')
+            continue;
+        /* KEY=VALUE when everything before the '=' is a name. */
+        eq = line;
+        while (*eq == '_' || (*eq >= 'A' && *eq <= 'Z') || (*eq >= 'a' && *eq <= 'z')
+               || (eq > line && *eq >= '0' && *eq <= '9'))
+            eq++;
+        if (*eq == '=' && eq > line) {
+            *eq = 0;
+            if (!strcmp(line, "XBELOADER_SELF"))
+                snprintf(s_ps4_self, sizeof s_ps4_self, "%s", eq + 1);
+            else if (!strcmp(line, "XBELOADER_RETURN"))
+                snprintf(s_ps4_return, sizeof s_ps4_return, "%s", eq + 1);
+            else {
+                size_t used = strlen(s_ps4_env);
+                setenv(line, eq + 1, 1);
+                snprintf(s_ps4_env + used, sizeof s_ps4_env - used, "%s=%s\n", line, eq + 1);
+            }
+        } else if (!s_ps4_hand[0]) {
+            snprintf(s_ps4_hand, sizeof s_ps4_hand, "%s", line);
+        }
+    }
+    fclose(f);
+    remove(p);
+    /* A new launch from the front end: a quick reboot still pending from
+     * an earlier game is not this one's. */
+    remove(PS4_LAUNCH_DIR "/next.txt");
+    fprintf(stderr, "[xbeloader] hand-off: %s (self %s, return %s)\n",
+            s_ps4_hand[0] ? s_ps4_hand : "(none)", s_ps4_self,
+            s_ps4_return[0] ? s_ps4_return : "(none)");
+    return s_ps4_hand[0] ? s_ps4_hand : NULL;
+}
+
 
 static const char *ps4_standalone_start(void)
 {
@@ -906,6 +988,12 @@ static const char *ps4_standalone_start(void)
                                          : "[xbeloader] log: could not open it\n");
     }
     xbe = read_launch_config(PS4_LAUNCH_DIR "/xbeloader.cfg");
+    {
+        /* Theseus's game wins over the cfg's; the cfg's settings stay. */
+        const char *h = ps4_take_handoff();
+        if (h)
+            xbe = h;
+    }
     default_env("RECOMP_XBOX_ROOT", PS4_LAUNCH_DIR);
     /* Guest memory comes from the app's flexible memory, ~185 MB in all;
      * the PC's 190 MB extended-VMA window alone used it up, and then no
@@ -920,9 +1008,31 @@ static const char *ps4_standalone_start(void)
         if (fgets(s_ps4_next, sizeof s_ps4_next, f)) {
             s_ps4_next[strcspn(s_ps4_next, "\r\n")] = 0;
             if (fgets(page, sizeof page, f)) {
+                char ln[256];
                 page[strcspn(page, "\r\n")] = 0;
                 if (page[0])
                     setenv("RECOMP_LAUNCH_PAGE", page, 1);
+                if (fgets(ln, sizeof ln, f)) {
+                    ln[strcspn(ln, "\r\n")] = 0;
+                    if (ln[0])
+                        snprintf(s_ps4_self, sizeof s_ps4_self, "%s", ln);
+                    if (fgets(ln, sizeof ln, f)) {
+                        char kv[1024];
+                        ln[strcspn(ln, "\r\n")] = 0;
+                        snprintf(s_ps4_return, sizeof s_ps4_return, "%s", ln);
+                        /* The hand-off's settings, kept for the next one. */
+                        while (fgets(kv, sizeof kv, f)) {
+                            char *eq = strchr(kv, '=');
+                            size_t used = strlen(s_ps4_env);
+                            kv[strcspn(kv, "\r\n")] = 0;
+                            if (!eq || eq == kv)
+                                continue;
+                            snprintf(s_ps4_env + used, sizeof s_ps4_env - used, "%s\n", kv);
+                            *eq = 0;
+                            setenv(kv, eq + 1, 1);
+                        }
+                    }
+                }
             }
         }
         fclose(f);
@@ -930,6 +1040,8 @@ static const char *ps4_standalone_start(void)
         if (s_ps4_next[0])
             xbe = s_ps4_next;
     }
+    if (s_ps4_return[0])
+        recomp_host_return = ps4_return;
     {
         extern void xbox_InputInit(void);
         xbox_InputInit();
@@ -1020,6 +1132,19 @@ int main(int argc, char **argv)
         return 2;
     }
 #ifdef XBOXRECOMP_HAS_XISO
+    {
+        /* Logins for smb:// games, where the loader reads shares itself
+         * (host_smb.c; the PS4): RECOMP_SMB_CREDENTIALS, else
+         * <Xbox root>/System/smb.cfg. */
+        const char *cf = getenv("RECOMP_SMB_CREDENTIALS"), *root = getenv("RECOMP_XBOX_ROOT");
+        char path[1024];
+        if (!cf && root) {
+            snprintf(path, sizeof path, "%s/System/smb.cfg", root);
+            cf = path;
+        }
+        if (cf)
+            hsmb_set_credentials_file(cf);
+    }
     if (prepare_game_paths() != 0)
         return 2;
 #endif
