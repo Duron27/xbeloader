@@ -200,6 +200,45 @@ static void on_fault(int sig, siginfo_t *si, void *ucv)
                 }
                 fprintf(stderr, "\n");
             }
+            {   /* Return addresses on the stack: a word inside the XBE image
+                 * just after a call instruction (E8 rel32, FF /2). The only
+                 * caller chain a crash in a shared helper (an allocator, a
+                 * memcpy) leaves; ebp chains are often FPO-broken. */
+                uint32_t lo = 0x10000u + 0x1000u;
+                uint32_t hi = 0x10000u + *(const uint32_t *)(uintptr_t)0x1010Cu;
+                const uint32_t *sp = (const uint32_t *)(uintptr_t)esp;
+                int n = 0;
+                fprintf(stderr, "  callers:");
+                for (i = 0; i < 1024 && n < 24; i++) {
+                    uint32_t v = sp[i];
+                    const uint8_t *c = (const uint8_t *)(uintptr_t)v;
+                    if (v < lo + 8 || v >= hi)
+                        continue;
+                    if (c[-5] == 0xE8 || (c[-2] == 0xFF && (c[-1] & 0x38) == 0x10)
+                        || (c[-3] == 0xFF && (c[-2] & 0x38) == 0x10)
+                        || (c[-6] == 0xFF && (c[-5] & 0x38) == 0x10)) {
+                        fprintf(stderr, " %08X@+%X", v, i * 4);
+                        n++;
+                    }
+                }
+                fprintf(stderr, "\n");
+            }
+            {   /* The ebp chain with each frame's first arguments: where the
+                 * bad value a crashing helper was handed came from. Stops at
+                 * the first frame pointer that leaves the stack. */
+                uint32_t bp = (uint32_t)g[REG_RBP];
+                int f;
+                for (f = 0; f < 6 && bp > esp && bp - esp < 0x10000 && !(bp & 3); f++) {
+                    const uint32_t *fr = (const uint32_t *)(uintptr_t)bp;
+                    fprintf(stderr, "  frame %d: ebp=%08X ret=%08X args %08X %08X %08X %08X\n",
+                            f, bp, fr[1], fr[2], fr[3], fr[4], fr[5]);
+                    if (fr[0] <= bp)
+                        break;
+                    bp = fr[0];
+                }
+            }
+            if (native_kcall_ring_dump)   /* native build only */
+                native_kcall_ring_dump();
         } else {
             fprintf(stderr, "[CRASH] %s in host code at %p (rip %p); guest esp 0x%08X\n",
                     strsignal(sig), si->si_addr, (void *)g[REG_RIP], g_esp);

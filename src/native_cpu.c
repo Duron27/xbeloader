@@ -749,6 +749,29 @@ static void native_call(uint32_t va)
 static int s_sp_on;
 static void sp_count_kcall(uint32_t slot, uint32_t ret);
 
+/* The last kernel calls, for the crash report: a corrupted callee-saved
+ * register or a bad pointer handed to a helper is usually left by one of
+ * the few calls just before the fault. Desktop only. */
+#if defined(__linux__) && !defined(__ORBIS__) && !defined(__XSDK__)
+#define KRING 48
+static struct { void *t; uint32_t slot, ret, esp, eax, esp_out, a[4]; } s_kring[KRING];
+static volatile uint32_t s_kring_n;
+#endif
+
+void native_kcall_ring_dump(void)
+{
+#if defined(__linux__) && !defined(__ORBIS__) && !defined(__XSDK__)
+    uint32_t n = s_kring_n, i = n > KRING ? n - KRING : 0;
+    fprintf(stderr, "  last kernel calls (oldest first):\n");
+    for (; i < n; i++) {
+        const typeof(s_kring[0]) *k = &s_kring[i % KRING];
+        fprintf(stderr, "    t%04X slot %3u ret %08X esp %08X->%08X eax %08X args %08X %08X %08X %08X\n",
+                (unsigned)(((uintptr_t)k->t >> 4) & 0xFFFF), k->slot, k->ret, k->esp,
+                k->esp_out, k->eax, k->a[0], k->a[1], k->a[2], k->a[3]);
+    }
+#endif
+}
+
 /* Called from native_kgate64 on the host stack, host fs restored. */
 void native_kernel_call(NativeThread *t);
 void native_kernel_call(NativeThread *t)
@@ -772,6 +795,12 @@ void native_kernel_call(NativeThread *t)
         return;
     }
 
+#if defined(__linux__) && !defined(__ORBIS__) && !defined(__XSDK__)
+    uint32_t kr = __atomic_fetch_add(&s_kring_n, 1, __ATOMIC_RELAXED) % KRING;
+    s_kring[kr].t = t; s_kring[kr].slot = slot; s_kring[kr].ret = ret;
+    s_kring[kr].esp = t->esp; s_kring[kr].esp_out = 0; s_kring[kr].eax = 0;
+    { int ai; for (ai = 0; ai < 4; ai++) s_kring[kr].a[ai] = G32(t->esp + 4 + ai * 4); }
+#endif
     memcpy(saved, (uint8_t *)t + NT_REGS_OFF, NT_REGS_LEN);
     g_esp = t->esp;
     g_ecx = t->ecx; g_edx = t->edx; g_ebx = t->ebx;
@@ -786,7 +815,8 @@ void native_kernel_call(NativeThread *t)
     }
     /* A suspend that arrived while this thread was in host code lands here,
      * on its way back to the title (see suspend_signal). */
-    if (t->depth == 1 && w32_SuspendPending() && xbox_IrqlIsPassive())
+    if (t->depth == 1 && w32_SuspendPending() && xbox_IrqlIsPassive()
+            && !xbox_CsHeld())      /* else: on return from the last Leave */
         w32_SuspendPark();
     tsc_trap(1);
     memcpy((uint8_t *)t + NT_REGS_OFF, saved, NT_REGS_LEN);
@@ -795,6 +825,11 @@ void native_kernel_call(NativeThread *t)
     t->ecx = g_ecx;
     t->esp = g_esp;       /* past the return address and stdcall args */
     t->eip = ret;
+#if defined(__linux__) && !defined(__ORBIS__) && !defined(__XSDK__)
+    if (s_kring[kr].t == t && s_kring[kr].slot == slot) {
+        s_kring[kr].esp_out = g_esp; s_kring[kr].eax = g_eax;
+    }
+#endif
 
     /* A nested guest call that never returned. An exception handler the
      * kernel called (RtlRaiseException's dispatch) may finish by jumping
@@ -1183,7 +1218,8 @@ static void suspend_signal(int sig, siginfo_t *si, void *ucv)
     NativeThread *t = nt_get();
     (void)sig; (void)si;
     if (w32_SuspendPending() && t && t->depth == 1
-            && native_ctx_is_guest(ucv) && xbox_IrqlIsPassive())
+            && native_ctx_is_guest(ucv) && xbox_IrqlIsPassive()
+            && !xbox_CsHeld())
         w32_SuspendPark();
     else
         w32_SuspendAck();
@@ -1521,6 +1557,7 @@ static uint32_t sp_take(SpSlot *t, uint32_t slots, SpSlot *out)
  * clock: ITIMER_PROF only sees threads on a CPU, and a GPU thread waiting
  * on the PS4's GPU or on the title is the case to see. */
 static volatile uint32_t s_sp_gpu[32];
+static volatile uint32_t s_sp_be[8];   /* PS4: the back end's state while busy */
 static void *sp_gpu_sampler(void *arg)
 {
     extern volatile int g_nv2a_gpu_state;
@@ -1530,8 +1567,16 @@ static void *sp_gpu_sampler(void *arg)
         extern volatile int g_nv2a_pipe_busy;
         int g = g_nv2a_gpu_state;
         __sync_fetch_and_add(&s_sp_gpu[g < 0 ? 0 : g > 30 ? 30 : g], 1);
-        if (g_nv2a_pipe_busy)
+        if (g_nv2a_pipe_busy) {
             __sync_fetch_and_add(&s_sp_gpu[31], 1);     /* the back-end thread, counted apart */
+#if defined(__ORBIS__)
+            {
+                extern volatile int g_nv2a_be_state;
+                int b = g_nv2a_be_state;
+                __sync_fetch_and_add(&s_sp_be[b < 0 || b > 7 ? 0 : b], 1);
+            }
+#endif
+        }
         nanosleep(&d, NULL);
     }
     return NULL;
@@ -1574,8 +1619,8 @@ static void *sp_reporter(void *arg)
         }
         {
             static const char *names[32] = {
-                "idle", "walk", "flip held", "sync after walk", "4", "sync at release",
-                "sw method (ISR wait)", "7",
+                "idle", "walk", "flip held", "sync after walk", "pipe full", "sync at release",
+                "sw method (ISR wait)", "pipe drain",
                 [10] = "vk submit", "vk readback", "vk texhash", "vk decode",
                 "vk refresh", "vk display", "vk flushsync" };
             uint32_t c[32], sum = 0, j;
@@ -1587,6 +1632,20 @@ static void *sp_reporter(void *arg)
                     if (c[j]) fprintf(stderr, " %s=%.1f%%", names[j] ? names[j] : "?", 100.0 * c[j] / sum);
                 fprintf(stderr, "; back-end thread busy %.1f%%", 100.0 * c[31] / sum);
                 fprintf(stderr, "\n");
+#if defined(__ORBIS__)
+                {
+                    static const char *bn[8] = { "other", "gather", "textures", "descriptors",
+                                                 "recording", "submit/sync", "setup", "7" };
+                    uint32_t bc[8], bs = 0;
+                    for (j = 0; j < 8; j++) { bc[j] = __sync_lock_test_and_set(&s_sp_be[j], 0); bs += bc[j]; }
+                    if (bs) {
+                        fprintf(stderr, "[SPROF]  back end (wall, while busy):");
+                        for (j = 0; j < 8; j++)
+                            if (bc[j]) fprintf(stderr, " %s=%.1f%%", bn[j], 100.0 * bc[j] / bs);
+                        fprintf(stderr, "\n");
+                    }
+                }
+#endif
             }
         }
         n = sp_take(s_sp_guest, SP_SLOTS, tmp);

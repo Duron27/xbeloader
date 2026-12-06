@@ -60,3 +60,6 @@ void native_run_entry(uint32_t entry_va);
 /* Whether a signal context was taken in guest (32-bit) code. */
 struct ucontext_t;
 int native_ctx_is_guest(const void *ucontext);
+
+/* Print the most recent kernel calls (crash report; desktop only). */
+void native_kcall_ring_dump(void) __attribute__((weak));
