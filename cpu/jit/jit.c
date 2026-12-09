@@ -354,7 +354,7 @@ static void prof_fold(void)
 /* Every block by its start, open addressing (block index + 1, 0 empty): the
  * dispatch table holds one block per low 16 bits of eip, and two hot blocks
  * sharing a slot found their translations here rather than being made again
- * and again until the pool filled (Morrowind's menu: a flush every few
+ * and again until the pool filled (one title's menu: a flush every few
  * seconds). A block made dead (SMC) keeps its entry; start 0 matches none. */
 #define IDX_SIZE (MAX_BLOCKS * 2)
 static uint32_t *s_idx;
@@ -2396,7 +2396,7 @@ static void vbad_in(Em *em, int x)
  * v20-v27 (VXR): the moves, the logic, ADD/SUB/MULPS, SHUFPS, UNPCK[LH]PS,
  * MOVHLPS/MOVLHPS. Before, every one went lane by lane through X86 and the
  * frame scratch -- a load-hit-store stall per lane or two on the Xenon, and
- * Morrowind's audio FFT (0x73C88) is little else.
+ * one title's audio FFT (0x73C88) is little else.
  * The arithmetic is bit-exact where the vector unit and SSE round alike:
  * round to nearest, and no NaN, infinity or denormal among the operands or
  * results (vbad_in's thresholds keep a result of two normal operands
@@ -3450,7 +3450,7 @@ static void emit_mmx(Em *em, const Op *o, int ear)
  * them (the interpreter's single step). Before, every x87 instruction loaded
  * TOP, the empty bits and its operands from X86 and stored them back, and
  * the next loaded them again: a load-hit-store stall or several apiece on
- * the Xenon, and Morrowind's audio decode is x87 loops.
+ * the Xenon, and one title's audio decode is x87 loops.
  *
  * Within a block a push or pop is free: em->xc.rot says where the stack has
  * turned to -- ST(k) is in slot (k + rot) & 7, f14 + slot and r15 bit slot,

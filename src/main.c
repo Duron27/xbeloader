@@ -558,7 +558,7 @@ static int loader_main(void)
 #if defined(__linux__) && !defined(__ORBIS__) && !defined(__XSDK__)
     {   /* File I/O completion routines (ReadFileEx) run when the issuing
          * thread next waits alertably, as on the console, not inside the
-         * read. Baldur's Gate: Dark Alliance reads with ReadFileEx and then
+         * read. One title reads with ReadFileEx and then
          * waits alertably on an event nothing sets: only the completion
          * ending that wait (STATUS_USER_APC) lets it go on, so run inline
          * it waited forever. RECOMP_IO_APC_INLINE=1 is the old behaviour. */
@@ -886,7 +886,7 @@ static char s_ps4_env[2048];
 
 /* A quick reboot: the next image, its launch page, and (the hand-off being
  * gone by then) this program, the front end and the hand-off's settings, in
- * next.txt. Without the settings a game's second XBE (Morrowind's, on
+ * next.txt. Without the settings a game's second XBE (one title's, on
  * loading into the world) ran on the loader's own folder, and its share
  * had no login. */
 static void ps4_relaunch(const char *xbe, const char *page_file)
@@ -1211,7 +1211,7 @@ int main(int argc, char **argv)
     /* Vblanks on the 60 Hz schedule, enable registers honoured, acks
      * watched. The XDK vblank DPC acks PCRTC and spins on PMC_INTR before
      * it sets the miniport's vblank event; on the old tick the ack was lost
-     * after the first one, and a title waiting on that event (Morrowind's
+     * after the first one, and a title waiting on that event (one title's
      * frame loop) stopped there. */
     default_env("RECOMP_VBLANK", "paced");
     /* Hold each flip for the vblank the title asked for, as the console's
@@ -1221,20 +1221,19 @@ int main(int argc, char **argv)
     default_env("RECOMP_FLIP_PACING", "1");
     /* Overlapped reads answer STATUS_PENDING, as the DVD always does. A
      * read that "completes at once" takes a branch XDK code never sees on
-     * hardware: Morrowind's menu marks its texture pack in flight only on
+     * hardware: one title's menu marks its texture pack in flight only on
      * ERROR_IO_PENDING, so it never unpacked it and drew from a NULL slot
      * the moment the intro was skipped. */
     default_env("RECOMP_ASYNC_IO", "1");
     /* Follow XLaunchNewImage onto another XBE on the disc (the value is the
-     * game directory): Morrowind's Default.xbe is only the front end, and
-     * New Game boots morrowind.xbe. */
+     * game directory): one title's Default.xbe is only the front end, and
+     * New Game boots the game image. */
     default_env("RECOMP_RELAUNCH", s_game_dir);
     /* The console kernel keeps the image's physical pages out of the pool;
-     * without that a large image (Morrowind's is 4 MB) shares physical numbers
+     * without that a large image (one title's is 4 MB) shares physical numbers
      * with the USB stack's HCCA and the pad goes dead after a relaunch. */
     default_env("RECOMP_CONTIG_AVOID_IMAGE", "1");
-    /* The console has one CPU, and titles' threads lean on it: Crash Nitro
-     * Kart's CRI movie threads (an idle counter and a polling server, each
+    /* The console has one CPU, and titles' threads lean on it: one title's CRI movie threads (an idle counter and a polling server, each
      * spinning without a kernel call) ran at 1.5 fps against its main
      * thread on separate host cores, ~11 fps sharing one. Only the title's
      * own threads are pinned; GPU, audio and device threads keep theirs.

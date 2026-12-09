@@ -297,7 +297,7 @@ __asm__(
  * Using it is a cross-thread mixup that is quiet until it is not: the new
  * thread's native_enter stores its host fs base there, the creator's next
  * kernel gate loads it, and the creator's bridge then writes the register
- * globals into the other thread's TLS (Conker: the timer thread's g_esp
+ * globals into the other thread's TLS (one title: the timer thread's g_esp
  * became the main thread's esp, and its DSOUND timer DPC ran on the main
  * thread's live frames). Only the owner's pointer counts. gettid() is a
  * raw syscall, safe in the signal wrapper before the fs base is back. */
@@ -408,7 +408,7 @@ static int tsc_mode(void)
 /* Armed on the way into guest code (native_call, a kernel call's return),
  * lifted lazily: host code that reads the clock on a trapped thread traps
  * once, lifts it, and runs the instruction again. Host code reads the clock
- * far more often than titles do (Simpsons: 320,000 rdtsc a second from wait
+ * far more often than titles do (one title: 320,000 rdtsc a second from wait
  * loops against 10,000 of its own) and a trap each cost two thirds of the
  * frame rate; lifting it for every kernel call instead -- two prctl calls
  * each, on a title that makes hundreds of thousands -- made its loading
@@ -417,7 +417,7 @@ static __thread int s_tsc_trapped;
 
 /* The loader's own clock reads, on a thread with rdtsc trapped, go to the
  * kernel directly: the vDSO's clock_gettime reads the TSC, and each of those
- * trapped (16,000 a second from the kernel layer's waits on Simpsons).
+ * trapped (16,000 a second from the kernel layer's waits on one title).
  * Defined in the executable, so the runtime linked into it binds here;
  * libraries loaded later keep libc's and lift the trap on their first read. */
 #if !defined(NATIVE_PS4)
@@ -447,7 +447,7 @@ int gettimeofday(struct timeval *restrict tv, void *restrict tz)
  * A guest that runs cpuid natively sees the host CPU, not the console's
  * Pentium III, and the registers differ in more than the feature bits: leaf
  * 1's ebx is 0 on the console and carries the CLFLUSH size and logical CPU
- * count here (0x00100800). Return to Castle Wolfenstein's cpuid wrapper does
+ * count here (0x00100800). One title's cpuid wrapper does
  * not save ebx, and its caller kept a zero in ebx across the call; with the
  * host's value it indexed heap 0x100800 and crashed loading the menu.
  *
@@ -623,7 +623,7 @@ static uint64_t tsc_guest(void)
 }
 
 /* The XDK's QueryPerformanceCounter, the one rdtsc a title calls in a loop
- * (Simpsons: 99.9% of its traps, 30,000 a second through a load, which is
+ * (one title: 99.9% of its traps, 30,000 a second through a load, which is
  * where its loading screens went black for minutes):
  *
  *     mov ecx, [esp+4] ; rdtsc ; mov [ecx], eax ; mov [ecx+4], edx
@@ -641,7 +641,7 @@ static uint64_t tsc_guest(void)
 static const uint8_t k_qpc[] = { 0x8B, 0x4C, 0x24, 0x04, 0x0F, 0x31, 0x89, 0x01, 0x89, 0x51,
                                  0x04, 0x33, 0xC0, 0x40, 0xC2, 0x04, 0x00 };
 
-/* No padding in reach (Crash Nitro Kart packs its functions): the jump to
+/* No padding in reach (one title packs its functions): the jump to
  * the gate goes over the function's own first five bytes, the mov and the
  * rdtsc's first byte. In order, so no thread ever decodes half a jump: a
  * two-byte self-loop over the head first (a thread arriving there waits),
@@ -1245,7 +1245,7 @@ static void native_sig_entry(int sig, siginfo_t *si, void *ucv)
      * an emulated MMIO write releases the dispatch gate, whose release point
      * drains DPCs onto g_esp. Point it below the interrupted esp for the
      * handler, so those frames land in free stack instead of over live ones
-     * (Conker: DirectSound's timer DPC overwrote a std::string). The margin
+     * (one title: DirectSound's timer DPC overwrote a std::string). The margin
      * covers a push the MMIO emulation completes. */
     in_guest = native_ctx_is_guest(ucv);
     if (in_guest) {
@@ -1409,7 +1409,7 @@ static void suspend_init(void)
  * RTL_CRITICAL_SECTION (kernel_rtl.c): LockCount at +0x10 (-1 free),
  * RecursionCount +0x14, OwningThread +0x18 = the owner's TIB, which every
  * thread has at fs:[0x1C] (KPCR.SelfPcr). The uncontended Enter and Leave
- * then need no host code at all, and a title that polls a lock -- Morrowind
+ * then need no host code at all, and a title that polls a lock -- one title
  * takes and drops one ~400,000 times a second on two threads -- pays a
  * gate crossing (two system calls on the PS4) for each. These routines do
  * the same steps as the C in guest code and jump to the slot's ordinary

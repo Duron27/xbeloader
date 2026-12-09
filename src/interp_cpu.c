@@ -104,7 +104,7 @@ __asm__(".section .jit,\"awx\",@nobits\n.balign 0x10000\n.skip 0x2000000\n.previ
 static int s_jit;
 /* The JIT lock, handed over in arrival order (a ticket lock). A plain mutex
  * goes back to the thread that just let it go: a thread ending one slice
- * takes the next at once, and two busy guest threads (Morrowind's video and
+ * takes the next at once, and two busy guest threads (one title's video and
  * audio decoders) held the main thread off for half a second at a time --
  * the menu's stutter. Here a thread wanting it back queues behind those
  * already waiting. RECOMP_JIT_FAIR=0: the plain mutex. */
@@ -1872,7 +1872,7 @@ static void run_level(InterpThread *t)
  * left, exactly as for a recompiled function. */
 #if defined(__XSDK__)
 /* ── RECOMP_JIT_BENCH=1: time a hot loop's JIT code on the hardware ──
- * Before the game's first instruction: Morrowind's audio twiddle loop
+ * Before the game's first instruction: one title's audio twiddle loop
  * (0x73FF6-0x74043, x87, 24 instructions an iteration) on made-up data in
  * the unused guest stack below ESP, with some of the JIT's checks left out
  * by turns (jit_bench_flags), next to what a load-hit-store costs and what
@@ -2058,7 +2058,7 @@ static void jit_bench(void)
     s_bench_ebp = base + 0x2400;
     jit_lock();
     fprintf(stderr, "[bench] JIT timing on the hardware, scratch at 0x%08X\n", base);
-    s_bench_cw = 0x023F;                /* double precision: Morrowind's own control word */
+    s_bench_cw = 0x023F;                /* double precision: one title's own control word */
     {
         unsigned saved = jit_options;
         jit_options = 0;
