@@ -442,8 +442,163 @@ int gettimeofday(struct timeval *restrict tv, void *restrict tz)
 }
 #endif
 
+/* ── cpuid ──────────────────────────────────────────────────
+ *
+ * A guest that runs cpuid natively sees the host CPU, not the console's
+ * Pentium III, and the registers differ in more than the feature bits: leaf
+ * 1's ebx is 0 on the console and carries the CLFLUSH size and logical CPU
+ * count here (0x00100800). Return to Castle Wolfenstein's cpuid wrapper does
+ * not save ebx, and its caller kept a zero in ebx across the call; with the
+ * host's value it indexed heap 0x100800 and crashed loading the menu.
+ *
+ * So cpuid faults on a thread running guest code (ARCH_SET_CPUID, where the
+ * CPU has CPUID faulting: Intel since Ivy Bridge, some AMD) and the fault
+ * answers with the console's values, the ones the interpreter returns. It is
+ * armed and lifted with the rdtsc trap; host code that runs cpuid on a
+ * trapped thread lifts it and runs the instruction again.
+ *
+ * A CPU without CPUID faulting gets the image's cpuid instructions patched to
+ * ud2 at load instead (cpuid_scan_image), each answered the same way. Only a
+ * 0F A2 right after an instruction that loads eax -- the leaf, which every
+ * cpuid needs -- or right before an rdtsc (a timing probe) counts as one, and
+ * the handler answers only the addresses it patched. RECOMP_CPUID=host leaves cpuid alone; =patch forces patching. */
+#if defined(__linux__) && !defined(NATIVE_PS4)
+#ifndef ARCH_GET_CPUID
+#define ARCH_GET_CPUID 0x1011
+#define ARCH_SET_CPUID 0x1012
+#endif
+static int s_cpuid_mode = -1;           /* -1 unknown, 0 off, 1 fault, 2 patch */
+static __thread int s_cpuid_trapped;
+static uint32_t s_cpuid_sites[256];     /* patched to ud2, sorted */
+static unsigned s_cpuid_nsites;
+
+/* Pick the mode once, before guest code runs: fault if this CPU can. */
+static int cpuid_mode(void)
+{
+    if (s_cpuid_mode < 0) {
+        const char *e = getenv("RECOMP_CPUID");
+        if (e && !strcmp(e, "host"))
+            s_cpuid_mode = 0;
+        else if (e && !strcmp(e, "patch"))
+            s_cpuid_mode = 2;
+        else if (syscall(SYS_arch_prctl, ARCH_SET_CPUID, 0) == 0) {
+            syscall(SYS_arch_prctl, ARCH_SET_CPUID, 1);
+            s_cpuid_mode = 1;
+        } else
+            s_cpuid_mode = 2;
+    }
+    return s_cpuid_mode;
+}
+
+static void cpuid_trap(int on)
+{
+    if (cpuid_mode() != 1 || s_cpuid_trapped == on)
+        return;
+    if (syscall(SYS_arch_prctl, ARCH_SET_CPUID, on ? 0 : 1) == 0)
+        s_cpuid_trapped = on;
+}
+
+static int cpuid_patched_at(uint32_t va)
+{
+    unsigned lo = 0, hi = s_cpuid_nsites;
+    while (lo < hi) {
+        unsigned mid = (lo + hi) / 2;
+        if (s_cpuid_sites[mid] == va)
+            return 1;
+        if (s_cpuid_sites[mid] < va)
+            lo = mid + 1;
+        else
+            hi = mid;
+    }
+    return 0;
+}
+
+/* Does an instruction that loads eax end at p? (the leaf, set up for cpuid) */
+static int loads_eax_before(const uint8_t *p)
+{
+    return p[-5] == 0xB8                                            /* mov eax, imm32 */
+        || (p[-3] == 0x8B && p[-2] == 0x45)                         /* mov eax, [ebp+d8] */
+        || (p[-6] == 0x8B && p[-5] == 0x85)                         /* mov eax, [ebp+d32] */
+        || (p[-4] == 0x8B && p[-3] == 0x44 && p[-2] == 0x24)        /* mov eax, [esp+d8] */
+        || ((p[-2] == 0x33 || p[-2] == 0x31) && p[-1] == 0xC0)      /* xor eax, eax */
+        || (p[-2] == 0x8B && (p[-1] & 0xF8) == 0xC0)                /* mov eax, r32 */
+        || (p[-2] == 0x89 && (p[-1] & 0xC7) == 0xC0);               /* mov eax, r32 */
+}
+
+/* Patch mode: each cpuid in the image becomes ud2 (0F 0B). */
+static void cpuid_scan_image(void)
+{
+    const uint32_t base = 0x10000u;
+    uint32_t size, a;
+
+    if (cpuid_mode() == 1)
+        fprintf(stderr, "[native] cpuid: trapped (CPUID faulting)\n");
+    if (cpuid_mode() != 2 || G32(base) != 0x48454258u)     /* "XBEH" */
+        return;
+    size = G32(base + 0x10C);                               /* SizeOfImage */
+    if (size < 16 || size > 0x4000000u)
+        return;
+    for (a = base + 8; a + 2 <= base + size; a++) {
+        uint8_t *p = (uint8_t *)(uintptr_t)a;
+        /* or a serialising cpuid before rdtsc, a timing probe */
+        if (p[0] != 0x0F || p[1] != 0xA2
+                || !(loads_eax_before(p) || (p[2] == 0x0F && p[3] == 0x31)))
+            continue;
+        if (s_cpuid_nsites == sizeof s_cpuid_sites / sizeof s_cpuid_sites[0])
+            break;
+        raw_mprotect((uintptr_t)p & ~(uintptr_t)4095, 8192, PROT_READ | PROT_WRITE | PROT_EXEC);
+        p[1] = 0x0B;
+        s_cpuid_sites[s_cpuid_nsites++] = a;                /* ascending */
+    }
+    fprintf(stderr, "[native] cpuid: patched %u in the image to ud2\n", s_cpuid_nsites);
+}
+
+/* cpuid (0F A2) at a fault, or a patched one (0F 0B): 1 if handled. */
+static int emulate_cpuid(ucontext_t *uc, int in_guest)
+{
+    greg_t *g = uc->uc_mcontext.gregs;
+    const uint8_t *ip = in_guest ? (const uint8_t *)(uintptr_t)(uint32_t)g[REG_RIP]
+                                 : (const uint8_t *)(uintptr_t)g[REG_RIP];
+    uint32_t leaf, a = 0, b = 0, c = 0, d = 0;
+
+    if (!s_cpuid_mode || (uintptr_t)ip < 0x10000u || ip[0] != 0x0F)
+        return 0;
+    if (ip[1] == 0x0B) {
+        if (!in_guest || !cpuid_patched_at((uint32_t)g[REG_RIP]))
+            return 0;
+    } else if (ip[1] != 0xA2) {
+        return 0;
+    } else if (!in_guest) {
+        /* Unconditionally, as for rdtsc: a clone inherits the trap with its
+         * own flag clear. */
+        s_cpuid_trapped = 0;
+        syscall(SYS_arch_prctl, ARCH_SET_CPUID, 1);
+        return 1;
+    }
+    leaf = (uint32_t)g[REG_RAX];
+    if (leaf == 0) {
+        a = 2;
+        b = 0x756E6547; d = 0x49656E69; c = 0x6C65746E;    /* GenuineIntel */
+    } else if (leaf == 1) {
+        a = 0x0683;                     /* family 6, model 8, stepping 3 */
+        d = 0x0383F9FF;                 /* fpu..cmov, mmx, fxsr, sse */
+    }
+    g[REG_RAX] = (greg_t)a;
+    g[REG_RBX] = (greg_t)b;
+    g[REG_RCX] = (greg_t)c;
+    g[REG_RDX] = (greg_t)d;
+    g[REG_RIP] += 2;
+    return 1;
+}
+#else
+static void cpuid_trap(int on) { (void)on; }
+static int emulate_cpuid(ucontext_t *uc, int in_guest) { (void)uc; (void)in_guest; return 0; }
+static void cpuid_scan_image(void) { }
+#endif
+
 static void tsc_trap(int on)
 {
+    cpuid_trap(on);
     if (!tsc_mode() || s_tsc_trapped == on)
         return;
     s_tsc_trapped = on;
@@ -695,6 +850,9 @@ static NativeThread *nt_self(void)
         int st = 0;
         if (syscall(SYS_prctl, PR_GET_TSC, &st, 0, 0, 0) == 0)
             s_tsc_trapped = st == PR_TSC_SIGSEGV;
+        /* and the cpuid trap (ARCH_GET_CPUID is 0 while it faults) */
+        if (syscall(SYS_arch_prctl, ARCH_GET_CPUID, 0, 0, 0, 0) == 0)
+            s_cpuid_trapped = 1;
     }
 #endif
     return t;
@@ -1101,6 +1259,9 @@ static void native_sig_entry(int sig, siginfo_t *si, void *ucv)
     } else if (sig == SIGSEGV && si->si_addr == NULL && tsc_mode()
             && emulate_tsc((ucontext_t *)ucv, in_guest)) {
         /* rdtsc on a trapped thread */
+    } else if (((sig == SIGSEGV && si->si_addr == NULL) || (sig == SIGILL && in_guest))
+            && emulate_cpuid((ucontext_t *)ucv, in_guest)) {
+        /* cpuid on a trapped thread */
     } else {
     /* Anything else runs with rdtsc allowed: the handlers below can read the
      * clock (the vDSO's rdtsc), and a fault inside a SIGSEGV handler, with
@@ -1452,6 +1613,7 @@ int native_cpu_init(void)
 #if defined(NATIVE_PS4)
     qpc_scan_image();
 #endif
+    cpuid_scan_image();
     suspend_init();
     nt_self();
     sample_prof_start();
