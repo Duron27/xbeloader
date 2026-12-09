@@ -728,6 +728,7 @@ int main(int argc, char **argv)
         return 2;
     }
     s_fuzz_sane = getenv("JIT_FUZZ_SANE") && atoi(getenv("JIT_FUZZ_SANE"));
+    if (getenv("JIT_PROF") && atoi(getenv("JIT_PROF"))) jit_options |= JIT_OPT_PROF;
     if (getenv("JIT_FAST_FP") && atoi(getenv("JIT_FAST_FP"))) {
         jit_options |= JIT_OPT_FAST_FP;     /* expect mismatches on NaN / infinity / denormal cases only */
         if (atoi(getenv("JIT_FAST_FP")) >= 2)

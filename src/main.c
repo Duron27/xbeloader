@@ -1112,6 +1112,9 @@ int main(int argc, char **argv)
         }
     }
 #if defined(__XSDK__)
+    /* Line-buffer stderr so newlib's fprintf emits one FATX/UDP write per line
+     * instead of one unbuffered write per format specifier (~100 ms stalls). */
+    setvbuf(stderr, NULL, _IOLBF, 2048);
     if (!s_xbe_path) {
         /* The cfg's options apply to every image; its XBE only to the first. */
         const char *cfg_xbe = read_launch_config("game:\\xeloader.cfg");
@@ -1122,6 +1125,19 @@ int main(int argc, char **argv)
     /* The extended-VMA window takes host memory up front on the 360 (the
      * table model backs it with one block): 64 MB, not the PC's 190. */
     default_env("RECOMP_EXT_VMA_MB", "64");
+    /* 360 performance defaults (all overridable in xeloader.cfg):
+     * - RECOMP_CS_MODE=guest enables the in-loop critical-section fast path
+     *   (avoids tens of millions of kernel bridge / JIT lock round-trips).
+     * - RECOMP_LOG=quiet silences per-4096-call kernel summaries and [FILE]
+     *   probes that otherwise flush to disk and UDP.
+     * - RECOMP_XSDK_GUEST_HW=0,3 keeps the main guest thread alone on Core 0
+     *   (hw 1 stays idle, eliminating Xenon dual-SMT pipeline contention) and
+     *   places secondary guest threads on Core 1's sibling (hw 3).
+     * - RECOMP_VK_SCALE=1 keeps native resolution instead of PC's 4x SSAA. */
+    default_env("RECOMP_CS_MODE", "guest");
+    default_env("RECOMP_LOG", "quiet");
+    default_env("RECOMP_XSDK_GUEST_HW", "0,3");
+    default_env("RECOMP_VK_SCALE", "1");
 #endif
 #if defined(__ORBIS__) && !defined(XBELOADER_EMBEDDED)
     if (!s_xbe_path)

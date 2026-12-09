@@ -62,7 +62,11 @@ typedef struct X86 {
     uint32_t xmm[8][4] __attribute__((aligned(16)));   /* 16-aligned: the JIT keeps them in VMX registers */
     uint32_t mxcsr;
     /* MMX: kept apart from the x87 stack (titles separate them with emms) */
+#if defined(__XSDK__) || defined(__powerpc__)
+    uint64_t mm[8] __attribute__((aligned(16)));   /* the PPC JIT keeps them in VMX registers */
+#else
     uint64_t mm[8];
+#endif
 
     uint64_t icount;
     X86Stop stop;

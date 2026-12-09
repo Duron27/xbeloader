@@ -58,6 +58,7 @@ int  jit_hook_add(uint32_t eip, JitHookFn fn, void *user);
  * change leaves out these checks. */
 #define JIT_BENCH_NO_RESCHK 1   /* x87 single results' range */
 #define JIT_BENCH_NO_OPCHK 2    /* x87 operands' single / NaN checks */
+#define JIT_BENCH_NO_PRELOAD 4  /* x87 operand preload (RECOMP_JIT_PRELOAD=0) */
 extern unsigned jit_bench_flags;
 
 /* Options; code translated after a change uses them (jit_flush to apply now).
@@ -79,6 +80,9 @@ extern unsigned jit_bench_flags;
  * until blocks can switch between double (FPR) and VMX x87 (as Microsoft's
  * emulator does with FPVMismatchGlue). */
 #define JIT_OPT_X87_VMX 2
+/* JIT_OPT_PROF (RECOMP_JIT_PROF=1): each block counts its entries; jit_report
+ * then lists the blocks with the most guest instructions run (entries x ops). */
+#define JIT_OPT_PROF 4
 extern unsigned jit_options;
 
 #endif
