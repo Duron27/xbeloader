@@ -611,6 +611,61 @@ static void qpc_scan_image(void)
 }
 #endif
 
+/* cpuid answers as the console's Pentium III. A PC's answer differs in more
+ * than features: leaf 1 ebx is 0 on the P3 and the CLFLUSH size, logical CPU
+ * count and APIC id here. Return to Castle Wolfenstein's CPU check does not
+ * save ebx, and its caller goes on to use it as 0 (a heap index): NULL heap.
+ *
+ * Few CPUs can trap cpuid, so the image's copies are found up front and
+ * 0F A2 becomes CD A2 (int 0A2h), a #GP that emulate_privileged answers.
+ * The two bytes also turn up inside operands and data, so only code
+ * sections are read and only a cpuid whose leaf was just loaded into eax is
+ * taken. A cpuid that only serializes an rdtsc is left alone: its results
+ * are dropped, and a trap inside a timed stretch would be what it measures. */
+static int cpuid_leaf_load(const uint8_t *p, uint32_t before)
+{
+    if (before >= 5 && p[-5] == 0xB8) {              /* mov eax, leaf */
+        uint32_t leaf = G32((uint32_t)(uintptr_t)(p - 4));
+        if ((leaf & 0x7FFFFFFFu) <= 8)
+            return 1;
+    }
+    if (before >= 4 && p[-4] == 0x8B && p[-3] == 0x44 && p[-2] == 0x24)
+        return 1;                                    /* mov eax, [esp+d8] */
+    if (before >= 3 && p[-3] == 0x8B && p[-2] == 0x45)
+        return 1;                                    /* mov eax, [ebp+d8] */
+    return before >= 2 && (p[-2] == 0x33 || p[-2] == 0x31) && p[-1] == 0xC0;   /* xor eax, eax */
+}
+
+static void cpuid_scan_image(void)
+{
+    const uint32_t base = 0x10000u;
+    uint32_t size, sec, count, i, a, n = 0;
+
+    if (G32(base) != 0x48454258u)            /* "XBEH" */
+        return;
+    size = G32(base + 0x10C);                /* SizeOfImage */
+    count = G32(base + 0x11C);
+    sec = G32(base + 0x120);
+    if (size > 0x4000000u || count > 1024 || sec < base
+            || sec - base > size || count * 0x38u > size - (sec - base))
+        return;
+    for (i = 0; i < count; i++, sec += 0x38) {
+        uint32_t va = G32(sec + 4), len = G32(sec + 8);
+        if (!(G32(sec) & 4) || va < base || va - base > size || len > size - (va - base))
+            continue;                        /* not executable, or not sane */
+        for (a = va; len >= 4 && a <= va + len - 4; a++) {
+            uint8_t *p = (uint8_t *)(uintptr_t)a;
+            if (p[0] != 0x0F || p[1] != 0xA2 || (p[2] == 0x0F && p[3] == 0x31)
+                    || !cpuid_leaf_load(p, a - va))
+                continue;
+            p[0] = 0xCD;
+            n++;
+        }
+    }
+    if (n)
+        fprintf(stderr, "[native] %u cpuid in the image answer as the Pentium III\n", n);
+}
+
 /* rdtsc (0F 31) or rdtscp (0F 01 F9) at the fault: 1 if emulated. */
 static int emulate_tsc(ucontext_t *uc, int in_guest)
 {
@@ -979,6 +1034,14 @@ static int emulate_privileged(ucontext_t *uc)
         return 0;
     switch (ip[0]) {
     case 0xCD:
+        if (ip[1] == 0xA2) {                           /* cpuid, see cpuid_scan_image */
+            uint32_t r[4];
+            xbox_Cpuid((uint32_t)g[REG_RAX], (uint32_t)g[REG_RCX], r);
+            g[REG_RAX] = r[0]; g[REG_RBX] = r[1];
+            g[REG_RCX] = r[2]; g[REG_RDX] = r[3];
+            len = 2;
+            break;
+        }
         /* int 2Dh: the NT debug service (DbgPrint, DbgPrompt, symbol
          * loads), always followed by int3. With no debugger attached the
          * kernel returns STATUS_SUCCESS and resumes past the int3. eax is
@@ -1449,6 +1512,7 @@ int native_cpu_init(void)
     fprintf(stderr, "[native] gate page at 0x%08X; %u kernel imports routed"
             " (thunk table 0x%08X)\n", NATIVE_GATE_VA, patched, base);
     cs_fast_install(g, base, count);
+    cpuid_scan_image();
 #if defined(NATIVE_PS4)
     qpc_scan_image();
 #endif
