@@ -54,6 +54,7 @@ extern JitStats g_jit_stats;
 typedef int (*JitHookFn)(X86 *c, void *user);
 void jit_hook_clear(void);
 int  jit_hook_add(uint32_t eip, JitHookFn fn, void *user);
+int  jit_hook_add_x87(uint32_t eip, JitHookFn fn, void *user);
 /* Timing experiments only (results may be wrong): code translated after a
  * change leaves out these checks. */
 #define JIT_BENCH_NO_RESCHK 1   /* x87 single results' range */
@@ -83,6 +84,16 @@ extern unsigned jit_bench_flags;
 /* JIT_OPT_PROF (RECOMP_JIT_PROF=1): each block counts its entries; jit_report
  * then lists the blocks with the most guest instructions run (entries x ops). */
 #define JIT_OPT_PROF 4
+/* JIT_OPT_X87_HYBRID (RECOMP_JIT_FAST_FP=3, 360 default): per-block hybrid x87.
+ * Pure 32-bit float blocks keep the x87 stack splatted in VMX (v12-v19, zero
+ * Xenon load-hit-store stalls), while blocks with m64/FILD/FISTP/FLDCW/MMX or
+ * transcendentals run in exact 53-bit double FPRs (f14-f21). Bit 31 of r15
+ * tracks the live register file across blocks with shared conversion glue. */
+#define JIT_OPT_X87_HYBRID 8
 extern unsigned jit_options;
+#if defined(__XSDK__) || defined(JIT_QEMU)
+/* RECOMP_JIT_PTIME=1 with JIT_OPT_PROF: per-block time from the timebase (jit_report) */
+extern int jit_ptime;
+#endif
 
 #endif

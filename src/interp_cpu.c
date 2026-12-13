@@ -492,13 +492,20 @@ static void jit_setup(void)
     s_jit = 1;
     e = getenv("RECOMP_JIT_FAST_FP");
 #if defined(__XSDK__)
-    /* On Xbox 360 default to FAST_FP=1 (keeps full 53-bit double precision
-     * while dropping per-op 30-cycle NaN/Inf branches). Set RECOMP_JIT_FAST_FP=0
-     * to restore strict NaN bailouts, or =2 for experimental VMX x87. */
-    if (!e || atoi(e)) {
-        jit_options |= JIT_OPT_FAST_FP;
-        if (e && atoi(e) >= 2)
-            jit_options |= JIT_OPT_X87_VMX;
+    /* On Xbox 360 default to FAST_FP=1 (full 53-bit doubles, no per-op NaN
+     * branches). =3 is hybrid VMX x87 (m32-only blocks in single-precision
+     * VMX): faster per block, but it hangs one title in a GPU wait and
+     * halves its frame rate there, so it is opt-in. =2 full VMX x87, =0
+     * strict NaN bailouts. */
+    {
+        int fpm = e ? atoi(e) : 1;
+        if (fpm > 0) {
+            jit_options |= JIT_OPT_FAST_FP;
+            if (fpm == 2)
+                jit_options |= JIT_OPT_X87_VMX;
+            else if (fpm >= 3)
+                jit_options |= JIT_OPT_X87_HYBRID;
+        }
     }
 #else
     if (e && atoi(e)) {
@@ -516,13 +523,19 @@ static void jit_setup(void)
         jit_options |= JIT_OPT_PROF;
         fprintf(stderr, "[jit] block profile on (RECOMP_JIT_PROF)\n");
     }
+    e = getenv("RECOMP_JIT_PTIME");
+    if (e && atoi(e) && (jit_options & JIT_OPT_PROF)) {
+        jit_ptime = 1;
+        fprintf(stderr, "[jit] per-block timer on (RECOMP_JIT_PTIME)\n");
+    }
 #endif
 #if defined(__ORBIS__)
     fprintf(stderr, "[jit] x86 -> x86-64 JIT on: %u KB code pool at %p\n",
             (unsigned)(bytes >> 10), base);
 #else
     fprintf(stderr, "[jit] x86 -> PowerPC JIT on: %u KB code pool at %p%s\n", (unsigned)(bytes >> 10), base,
-            (jit_options & JIT_OPT_X87_VMX) ? ", fast FP + VMX x87 (RECOMP_JIT_FAST_FP=2)"
+            (jit_options & JIT_OPT_X87_HYBRID) ? ", hybrid VMX/FPR x87 (RECOMP_JIT_FAST_FP=3)"
+          : (jit_options & JIT_OPT_X87_VMX) ? ", fast FP + VMX x87 (RECOMP_JIT_FAST_FP=2)"
           : (jit_options & JIT_OPT_FAST_FP) ? ", fast FP (RECOMP_JIT_FAST_FP=1)" : "");
 #endif
 }
@@ -673,6 +686,42 @@ static int cs_fast(X86 *c)
     c->r[X86_ESP] = esp + 8;                        /* return address + the argument */
     return 1;
 }
+
+#if defined(__XSDK__)
+/* The kernel calls cs_fast answers (the time, uncontended critical
+ * sections), as JIT hooks on their thunks: answered without leaving the
+ * JIT, which costs a full save and restore of the guest state. One title
+ * asks for the time ~100k times a second. RECOMP_JIT_KHOOKS=0: off. */
+static int hk_kernel_fast(X86 *c, void *user)
+{
+    c->eip = (uint32_t)(uintptr_t)user;
+    return cs_fast(c);
+}
+static void jit_kernel_fast_hooks(void)
+{
+    const char *e = getenv("RECOMP_JIT_KHOOKS");
+    unsigned slots[5], i, n = 0;
+    if (e && atoi(e) == 0)
+        return;
+    if (s_cs_fast < 0)
+        cs_fast_setup();
+    if (!s_cs_fast)
+        return;
+    slots[n++] = s_qst_slot;
+    slots[n++] = s_qpc_slot;
+    slots[n++] = s_qpf_slot;
+    slots[n++] = s_cs_enter_slot;
+    slots[n++] = s_cs_leave_slot;
+    for (i = 0; i < n; i++) {
+        uint32_t va;
+        if (slots[i] == ~0u)
+            continue;
+        va = INTERP_KWIN_BASE + slots[i] * 4u;
+        jit_hook_add(va, hk_kernel_fast, (void *)(uintptr_t)va);
+    }
+    fprintf(stderr, "[jit] kernel fast calls run in the JIT (RECOMP_JIT_KHOOKS)\n");
+}
+#endif
 
 static void stall_where(X86 *c, int where);
 static uint64_t stall_now(void);
@@ -2047,6 +2096,68 @@ static void bench_native(void)
     fprintf(stderr, "[bench] %-34s %7.1f ns/iteration (%5.0f cycles) (%g)\n", "gcc, similar math", (double)tot / 400 / BENCH_N,
             (double)tot / 400 / BENCH_N * 3.2, (double)acc);
 }
+/* small guest loops at code_va: the cost of the JIT's block linking, in
+ * cycles per iteration (ecx iterations, stop at the byte after the loop) */
+static void bench_loop(uint32_t code_va, const uint8_t *code, unsigned len, uint32_t stop, const char *what)
+{
+    X86 *c = &s_bench_c;
+    unsigned i, r;
+    uint64_t t, best = ~0ull;
+    const unsigned iters = 100000;
+    for (i = 0; i < len; i++) xbox_wr8(code_va + i, code[i]);
+    jit_invalidate(code_va, 0x100);
+    for (r = 0; r < 6; r++) {
+        X86Stop st;
+        x86_init(c, &s_guest);
+        c->kernel_base = stop;
+        c->kernel_size = 1;
+        c->eip = code_va;
+        c->r[X86_ECX] = iters;
+        c->r[X86_ESP] = s_bench_ebp - 0x100;
+        c->fcw = 0x027F;
+        c->mxcsr = 0x1F80;
+        c->fempty = 0xFF;
+        t = stall_now();
+        st = jit_run(c, 1u << 30);
+        t = stall_now() - t;
+        if (st != X86_STOP_KERNEL || c->eip != stop) {
+            fprintf(stderr, "[bench] %s: stopped %d at %08X\n", what, (int)st, c->eip);
+            return;
+        }
+        if (r && t < best) best = t;
+    }
+    fprintf(stderr, "[bench] %-40s %6.1f cycles/iteration\n", what, (double)best * 3.2 / iters);
+}
+static void bench_links(uint32_t base)
+{
+    uint32_t L = base + 0x1800, F = base + 0x1900, T = base + 0x1A00;   /* a page of its own: the stack page's pushes would count as code writes */
+    /* dec ecx; jnz L */
+    uint8_t loop[] = { 0x49, 0x75, 0xFD };
+    /* L: call F (direct); dec ecx; jnz L        F: ret */
+    uint8_t dcall[] = { 0xE8, 0, 0, 0, 0, 0x49, 0x75, 0xF8 };
+    /* L: mov eax, F; call eax; dec ecx; jnz L */
+    uint8_t icall[] = { 0xB8, 0, 0, 0, 0, 0xFF, 0xD0, 0x49, 0x75, 0xF6 };
+    /* L: mov eax, T; jmp eax   T: dec ecx; jnz L (jnz to L = base+0x2800) */
+    uint8_t ijmp[] = { 0xB8, 0, 0, 0, 0, 0xFF, 0xE0 };
+    uint8_t tgt[] = { 0x49, 0x0F, 0x85, 0, 0, 0, 0 };
+    uint32_t v;
+#define LE32(p, x) ((p)[0] = (uint8_t)(x), (p)[1] = (uint8_t)((x) >> 8), (p)[2] = (uint8_t)((x) >> 16), (p)[3] = (uint8_t)((x) >> 24))
+    xbox_wr8(F, 0xC3);
+    bench_loop(L, loop, sizeof loop, L + sizeof loop, "loop (dec, jnz)");
+    v = F - (L + 5); LE32(dcall + 1, v);
+    bench_loop(L, dcall, sizeof dcall, L + sizeof dcall, "+ direct call / ret");
+    LE32(icall + 1, F);
+    bench_loop(L, icall, sizeof icall, L + sizeof icall, "+ indirect call / ret");
+    LE32(ijmp + 1, T);
+    v = L - (T + 7); LE32(tgt + 3, v);
+#undef LE32
+    {
+        unsigned i;
+        for (i = 0; i < sizeof tgt; i++) xbox_wr8(T + i, tgt[i]);
+        jit_invalidate(T, 0x10);
+    }
+    bench_loop(L, ijmp, sizeof ijmp, T + sizeof tgt, "jmp eax (dispatcher) + jnz");
+}
 static void jit_bench(void)
 {
     uint32_t base;
@@ -2073,6 +2184,7 @@ static void jit_bench(void)
         bench_variant(JIT_BENCH_NO_RESCHK | JIT_BENCH_NO_OPCHK, "single, no checks");
         jit_options = saved;
     }
+    bench_links(base);
     bench_lhs();
     bench_fcmp();
     bench_native();
@@ -2300,6 +2412,9 @@ int native_cpu_init(void)
         const char *he = getenv("RECOMP_XDK_HOOKS");
         if (!he || atoi(he) != 0)
             xdk_hooks_scan_xbe(&s_guest, jit_hook_add);
+#if defined(__XSDK__)
+        jit_kernel_fast_hooks();
+#endif
     }
 #endif
     self();

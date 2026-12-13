@@ -122,6 +122,7 @@ typedef struct XdkCtx {
     uint32_t wma_invquant_va, wma_iq_tbl_va, wma_recon_stereo_va;
     uint32_t d3d_push_transp_va, d3d_matmul_va, d3dx_matmul_va;
     uint32_t d3d_inv4x4_va, d3d_flush_vtx_va, d3d_stream_tbl_va;
+    uint32_t crt_ftol2_va, crt_stricmp_va;
 } XdkCtx;
 
 static XdkCtx s_ctx;
@@ -2269,6 +2270,75 @@ static int hook_D3D_FlushVtxOffsets(X86 *c, void *user)
     c->eip = st[6];  /* [esp + 0x18] */
     return 1;
 }
+
+/* Standard MSVC 7.0 CRT _ftol2: pops ST(0) and truncates toward zero into EDX:EAX. */
+static int hook_CRT_ftol2(X86 *c, void *user)
+{
+    uint32_t ret, top = c->fpu_top & 7u;
+    double v;
+    int64_t r;
+    (void)user;
+    if ((c->fcw & 0x0C00u) != 0u)
+        return 0;
+    if (c->fempty & (1u << top))
+        return 0;
+    v = c->st[top];
+    if (!(v >= -9223372036854774784.0 && v <= 9223372036854774784.0))
+        return 0;
+    if (!rd_stack(c->g, c->r[4], 1, &ret))
+        return 0;
+    r = (int64_t)v;
+    c->fempty |= (uint8_t)(1u << top);
+    c->fint_ok &= (uint8_t)~(1u << top);
+    c->fpu_top = (top + 1u) & 7u;
+    c->r[0] = (uint32_t)(uint64_t)r;
+    c->r[2] = (uint32_t)((uint64_t)r >> 32);
+    c->r[4] += 4u;
+    c->eip = ret;
+    return 1;
+}
+
+/* Standard MSVC 7.0 CRT _stricmp(s1, s2): ASCII case-insensitive string compare. */
+static int hook_CRT_stricmp(X86 *c, void *user)
+{
+    uint32_t st[3], va1, va2;
+    (void)user;
+    if (!rd_stack(c->g, c->r[4], 3, st))
+        return 0;
+    va1 = st[1];
+    va2 = st[2];
+    for (;;) {
+        const uint8_t *p1 = guest_ptr(c->g, va1, 1);
+        const uint8_t *p2 = guest_ptr(c->g, va2, 1);
+        uint32_t r1 = 4096u - (va1 & 4095u);
+        uint32_t r2 = 4096u - (va2 & 4095u);
+        uint32_t n = r1 < r2 ? r1 : r2;
+        if (!p1 || !p2)
+            return 0;
+        if (va1 + n < va1 || va2 + n < va2)
+            return 0;
+        va1 += n;
+        va2 += n;
+        while (n--) {
+            uint8_t c1 = *p1++, c2 = *p2++;
+            if (c1 != c2) {
+                uint8_t l1 = (c1 >= 'A' && c1 <= 'Z') ? (uint8_t)(c1 + 32u) : c1;
+                uint8_t l2 = (c2 >= 'A' && c2 <= 'Z') ? (uint8_t)(c2 + 32u) : c2;
+                if (l1 != l2) {
+                    c->r[0] = (l1 < l2) ? 0xFFFFFFFFu : 1u;
+                    c->r[4] += 4u;
+                    c->eip = st[0];
+                    return 1;
+                }
+            } else if (c1 == 0u) {
+                c->r[0] = 0u;
+                c->r[4] += 4u;
+                c->eip = st[0];
+                return 1;
+            }
+        }
+    }
+}
 #endif
 
 /* ── Position-independent XDK byte signatures ──────────────── */
@@ -2522,6 +2592,25 @@ static const int16_t SIG_D3D_FLUSH_VTX_OFFSETS[] = {
     0x08, 0xc2, 0x08, 0x00,
 };
 
+static const int16_t SIG_CRT_FTOL2[117] = {
+    0x55, 0x8b, 0xec, 0x83, 0xec, 0x20, 0x83, 0xe4, 0xf0, 0xd9, 0xc0, 0xd9, 0x54, 0x24, 0x18, 0xdf,
+    0x7c, 0x24, 0x10, 0xdf, 0x6c, 0x24, 0x10, 0x8b, 0x54, 0x24, 0x18, 0x8b, 0x44, 0x24, 0x10, 0x85,
+    0xc0, 0x74, 0x3c, 0xde, 0xe9, 0x85, 0xd2, 0x79, 0x1e, 0xd9, 0x1c, 0x24, 0x8b, 0x0c, 0x24, 0x81,
+    0xf1, 0x00, 0x00, 0x00, 0x80, 0x81, 0xc1, 0xff, 0xff, 0xff, 0x7f, 0x83, 0xd0, 0x00, 0x8b, 0x54,
+    0x24, 0x14, 0x83, 0xd2, 0x00, 0xeb, 0x2c, 0xd9, 0x1c, 0x24, 0x8b, 0x0c, 0x24, 0x81, 0xc1, 0xff,
+    0xff, 0xff, 0x7f, 0x83, 0xd8, 0x00, 0x8b, 0x54, 0x24, 0x14, 0x83, 0xda, 0x00, 0xeb, 0x14, 0x8b,
+    0x54, 0x24, 0x14, 0xf7, 0xc2, 0xff, 0xff, 0xff, 0x7f, 0x75, 0xb8, 0xd9, 0x5c, 0x24, 0x18, 0xd9,
+    0x5c, 0x24, 0x18, 0xc9, 0xc3,
+};
+
+static const int16_t SIG_CRT_STRICMP[78] = {
+    0x55, 0x8b, 0xec, 0x57, 0x56, 0x53, 0x8b, 0x75, 0x0c, 0x8b, 0x7d, 0x08, 0xb0, 0xff, 0x8b, 0xff,
+    0x0a, 0xc0, 0x74, 0x32, 0x8a, 0x06, 0x83, 0xc6, 0x01, 0x8a, 0x27, 0x83, 0xc7, 0x01, 0x38, 0xc4,
+    0x74, 0xee, 0x2c, 0x41, 0x3c, 0x1a, 0x1a, 0xc9, 0x80, 0xe1, 0x20, 0x02, 0xc1, 0x04, 0x41, 0x86,
+    0xe0, 0x2c, 0x41, 0x3c, 0x1a, 0x1a, 0xc9, 0x80, 0xe1, 0x20, 0x02, 0xc1, 0x04, 0x41, 0x38, 0xe0,
+    0x74, 0xce, 0x1a, 0xc0, 0x1c, 0xff, 0x0f, 0xbe, 0xc0, 0x5b, 0x5e, 0x5f, 0xc9, 0xc3,
+};
+
 #endif
 #undef W
 
@@ -2709,6 +2798,10 @@ int xdk_hooks_scan_xbe(const Guest *g, int (*add_hook)(uint32_t eip, JitHookFn f
                 }
             }
         }
+        if (!s_ctx.crt_ftol2_va)
+            s_ctx.crt_ftol2_va = sig_find(sec, scan_sz, va, SIG_CRT_FTOL2, ARRAY_LEN(SIG_CRT_FTOL2));
+        if (!s_ctx.crt_stricmp_va)
+            s_ctx.crt_stricmp_va = sig_find(sec, scan_sz, va, SIG_CRT_STRICMP, ARRAY_LEN(SIG_CRT_STRICMP));
 #endif
     }
 
@@ -2750,6 +2843,9 @@ int xdk_hooks_scan_xbe(const Guest *g, int (*add_hook)(uint32_t eip, JitHookFn f
     REG(d3d_inv4x4_va, hook_D3D_Inverse4x4);
     if (s_ctx.d3d_stream_tbl_va)
         REG(d3d_flush_vtx_va, hook_D3D_FlushVtxOffsets);
+    if (s_ctx.crt_ftol2_va && jit_hook_add_x87(s_ctx.crt_ftol2_va, hook_CRT_ftol2, &s_ctx) >= 0)
+        installed++;
+    REG(crt_stricmp_va, hook_CRT_stricmp);
 #endif
 #undef REG
 
@@ -2759,7 +2855,7 @@ int xdk_hooks_scan_xbe(const Guest *g, int (*add_hook)(uint32_t eip, JitHookFn f
                 "huff=%08X runlvl=%08X/%08X swiz32=%08X binkyuv32=%08X "
                 "binkskip=%08X idct=%08X/%08X/%08X wmahist=%08X wmastereo=%08X "
                 "wmaiq=%08X(tbl=%08X) wmarecon=%08X "
-                "d3dpt=%08X d3dmm=%08X/%08X d3dinv=%08X d3dvtx=%08X(tbl=%08X)\n",
+                "d3dpt=%08X d3dmm=%08X/%08X d3dinv=%08X d3dvtx=%08X(tbl=%08X) ftol2=%08X stricmp=%08X\n",
                 installed, s_ctx.fft_va, s_ctx.mdct_va, s_ctx.mdct_tbl_va,
                 s_ctx.look1_va, s_ctx.look2_va, s_ctx.flush_va, s_ctx.getbits_va,
                 s_ctx.huff_va, s_ctx.runlvl_va, s_ctx.runlvl_loop_va, s_ctx.swiz32_va,
@@ -2768,7 +2864,8 @@ int xdk_hooks_scan_xbe(const Guest *g, int (*add_hook)(uint32_t eip, JitHookFn f
                 s_ctx.wma_save_hist_va, s_ctx.wma_stereo_va,
                 s_ctx.wma_invquant_va, s_ctx.wma_iq_tbl_va, s_ctx.wma_recon_stereo_va,
                 s_ctx.d3d_push_transp_va, s_ctx.d3d_matmul_va, s_ctx.d3dx_matmul_va,
-                s_ctx.d3d_inv4x4_va, s_ctx.d3d_flush_vtx_va, s_ctx.d3d_stream_tbl_va);
+                s_ctx.d3d_inv4x4_va, s_ctx.d3d_flush_vtx_va, s_ctx.d3d_stream_tbl_va,
+                s_ctx.crt_ftol2_va, s_ctx.crt_stricmp_va);
     }
     return installed;
 }

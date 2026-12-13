@@ -214,6 +214,11 @@ int jit_hook_add(uint32_t eip, JitHookFn fn, void *user)
     return 0;
 }
 
+int jit_hook_add_x87(uint32_t eip, JitHookFn fn, void *user)
+{
+    return jit_hook_add(eip, fn, user);
+}
+
 /* ── Opcode Fallback Stats & Debug Ring ──────────────────────────────── */
 
 static uint64_t s_unhandled[512]; /* 0..255 primary, 256..511 0F xx */

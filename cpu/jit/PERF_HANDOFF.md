@@ -1,6 +1,66 @@
 # Handoff: Morrowind performance on the Xbox 360 (GPU + x86 → PowerPC JIT)
 
-Written 2026-12-01, updated 2026-12-07. Everything here was measured on the real console (`192.168.1.65`) unless noted.
+Written 2026-12-01, updated 2026-12-09. Everything here was measured on the real console (`192.168.1.65`) unless noted.
+
+## 000. LATEST Update 2026-12-09 (agy — Full 20 fps Feasibility Audit & Action Plan)
+
+### Current Pushed Baseline (Commits `xbeloader` `edadaaa`..`e913a65`, `xboxrecomp` `a3c8000`..`486eeab`)
+- **Intro video (`Default.xbe`)**: Now **57–60.9 fps steady** (verified live 2026-12-09 in `tmp/prof_balmora_dec9.log`, 6.2M Bink/WMA hooks, 0 frames >100 ms in most 60f windows). *Note:* Because the intro runs 3.3× faster now, `tmp/load_balmora.pad` timings (`25000:start`, `48000:start`) missed the "Press START" → menu transition and need re-timing for automated Balmora boots.
+- **Balmora exterior (`tmp/run-2026-12-09/log.txt`, `tmp/balmora_live3.log`)**: **3.1–3.8 fps** (`263–322 ms/frame`, 2,100–2,733 draws/frame, 24 native hooks active including `d3dpt`/`d3dmm`/`d3dinv`/`d3dvtx`).
+
+### Exact Forensic Breakdown (Balmora at ~2,733 draws/frame, 3.1 fps = 322 ms/frame)
+1. **GPU Backend (Core 2): `123 ms/frame` total** (`98 ms/frame` at 2,100 draws) — caps FPS at **8–10 fps** even with infinite CPU:
+   - **`gather`: `62.6 ms/frame`** (`4035 ms / 60f`, `fast40` 148,647 / `full160` 12,052 / `vsh256` 3,288) — **~400 ns (~1,300 cycles) per vertex!**
+   - **`setup` (unaccounted inside `vk_draw_body`): `21.5 ms/frame`** (`recording 91.2 - gather 62.6 - desc 1.85 - pass 2.25 - rec 3.0`)
+   - **`wait` (Xenos GPU): `18.2 ms/frame`** (14.9 KB monolithic 8-light + 4-bone + 4-texgen `s_vs_ffp`)
+   - **`submit` (vulkan4xenon replay): `9.5 ms/frame`**
+   - `desc + pass + rec`: `7.1 ms/frame`; `texhash + surfhash + display`: `4.1 ms/frame`; `surface copies`: `9.0/frame`.
+2. **Guest CPU `t0` (Core 0): ~62–67 MIPS (~49 Xenon cycles / x86 insn)** across 1,352 Balmora EIP samples in `tmp/run-2026-12-09/log.txt`:
+   - **27.7% (`~86 ms/frame`) = GPU fence spin!** (`00336940` = `IDirect3DDevice8_GetVisibilityTestResult` returning `D3DERR_TESTINCOMPLETE` `0x88760828` + caller loop `000B2484`). Core 0 (`t0`) and Core 2 (GPU backend) are serialized at the occlusion/visibility query; cutting GPU backend time cuts this spin 1:1.
+   - **3.6% = non-spin `D3D`** (mostly `0033C400`, pushbuffer bookkeeping — D3D matrix/vtx hooks already removed most of the rest).
+   - **66.3% (`~205–224 ms/frame`) = `.text` non-spin (`~14.3M` real x86 insns/frame, NOT 28M!)** + `2.4%` `TAKEOUT_`.
+   - **Revised 20 fps CPU target:** Running **~14.3M real x86 insns in 50 ms** requires **~286 effective MIPS (~11 Xenon cycles/x86 insn)** — a **4.4× speedup** over today's 64 MIPS (not 8×). **14–16 fps is high-confidence; 18–20 fps is reachable if all waves below land.**
+
+### Critical Bugs & Discoveries Found in Code Audit (2026-12-09)
+1. **BUG in `xbeloader/cpu/jit/jit.c:5285`**:
+   ```c
+   case K_X87:
+       if (s_gen_fv <= 0 && o->mod != 3) mc_kill_all(em);
+       break;
+   ```
+   In default double mode (`s_gen_fv <= 0`), **every `K_X87` memory op (including READS like `fld`/`fmul`) unconditionally calls `mc_kill_all(em)` right after `emit_x87()` calls `mc_fpr_put()`**, completely wiping the FPR forwarding cache (`f10..f13`) and `gmc` on every float op! In hot functions like `00046D10` (16 LHS) and `00041C70` (loads `[esp+0x30]` 9× in a row -> 27 LHS!), this defeats store-to-load forwarding and repeated-load caching.
+2. **Instruction mix across the top 24 hot `.text` regions in Balmora (2,058 static insns disassembled from `tmp/mwxbe/morrowind.xbe`)**:
+   - **x87 ops: `23.6%` (`380` `m32` `DWORD PTR` ops vs ONLY `3` `m64` ops — and all 3 `m64` ops are inside MSVC CRT `_ftol2`!)**. The top 8 3D math regions (`00046D00`, `00041C00`, `00041D00`, `0007A500..700`, `0004A200`, `00047E00`) are 50–91% pure `m32` x87 with **ZERO `m64` ops**.
+   - **Memory ops (`PTR [` + `push`/`pop`): `~55%` of all instructions** (`0007FE00` is 39% `push`/`pop`!). Every `mem_op` (`jit.c:861–929`) emits 6–7 PPC insns + branch + 12-word inline cold stub.
+   - **Standard MSVC 7.0 CRT functions in top 15 hotspots**: `00251358` = **`_ftol2` (`2.37%` of Balmora!)** and `00259410` = **`_stricmp` (`1.18%` of Balmora!)**. Both are 100% generic `libc.lib` routines hookable by byte signature in `xdk_hooks.c`.
+   - **Inline cold stubs destroy Xenon's 32 KB L1I cache**: `translate()` (`jit.c:5474`) appends `emit_stubs()` directly after each block's hot code (~75–85% of each ~900-byte block is never-executed stubs!), spacing hot blocks ~1 KB apart.
+   - **`K_CALL`/`K_RET` (`jit.c:5190–5215`)**: Current 1-deep leaf predictor uses `mfctr` (high-latency SPR move on Xenon) and clears `CTR=0` on return, so **every non-leaf `ret` and every `K_CALLI` (C++ virtual call)** misses into `s_dispatch` (`mtctr`/`bctr` = 23-cycle mispredict).
+   - **`nv2a_vk.c` `setup` (`21.5 ms/frame`)**: Copies 1.6 KB `Nv2aVkFfpUniforms` **3× per draw** (`ffp_f → fu → vm → V.vsh_last` = 12.6 MB/frame), runs 40 int→float `fu.k` conversions even when `ffp_k` didn't change, zeroes 1.1 KB `un` and runs `target()`/`get_tex()`/`get_shader()` linear scans every draw.
+   - **`x360_gather_ffp_fast` (`nv2a_vk.c:3872`, `62.6 ms/frame`)**: Re-gathers and re-byteswaps ~150k static vertices every frame; does 4 separate `ix * stride` multiplies (`mullw` = 11 cycles each on Xenon) even for single-VB interleaved attributes; rejects `a_col->type == 4` (`UBYTE4`) into the slow `x360_decode_vec4` loop even though `x360_vl = 1` allows it (`nv2a_vk.c:4096` vs `3899`!).
+
+### Prioritized 100% Generic Roadmap to 15–20 fps
+
+| Wave | Scope & Exact Files | Target Impact |
+|---|---|---|
+| **Wave 5A** *(Quick wins)* | 1. Fix `jit.c:5285` `mc_kill_all` bug (only kill on actual stores / non-m32 ops, NOT `fld`/`fmul` reads).<br>2. Add generic MSVC CRT hooks in `xbeloader/cpu/jit/xdk_hooks.c`: **`_ftol2`** (`00251358`, `fctiwz`), **`_stricmp`** (`00259410`), plus `memcpy`/`memset` if matched.<br>3. `xboxrecomp/src/vulkan/nv2a_vk.c` (`vk_draw_body`): write `ffp_f` + cached `fu.k` directly into `vm` (1 copy instead of 3, skip 40 int→float conversions when `ffp_k` unchanged); 1-entry last-hit cache for `target()` (`color_va`/`zeta_va`), `get_tex()`, `get_shader()`; fix `a_col->type == 4` mismatch in `x360_gather_ffp_fast` + add single-VB interleaved fast loop with `dcbt`. | GPU `123 → ~70 ms`<br>`t0` `224 → ~185 ms`<br>**~4.5–5.5 fps** |
+| **Wave 5B** *(GPU < 30 ms)* | 1. **Persistent GPU Static VB/IB Cache (`nv2a_vk.c`)**: 8–12 MB `VkBuffer` in `MEMORY_TYPE_GPU` caching gathered 40-byte vertex buffers + 16-bit index buffers across frames keyed by `(attr VAs/formats/strides, idx_hash / nu)` with cheap sample-hash or dirty-page validation (like `texhash`, <1 ms/frame) — **OR** evaluate Xenos direct `vfetch` (`ENDIAN_8IN32`) if guest contiguous RAM can be imported in `vulkan4xenon`. Cuts `gather` `62.6 → ~3–5 ms`!<br>2. **Specialize `s_vs_ffp` (`nv2a_vk_shader.c`)**: split into 3 generic variants (`unlit`, `lit no-skin`, `full skinned+texgen`) based on `ffp_k` flags. Cuts Xenos `wait` `18.2 → ~7–9 ms`.<br>3. Fast compact gather for `vsh256` (avoiding per-attr `XBOX_VA8` in `gather_run`). | GPU **`123 → ~25–30 ms`**<br>Eliminates ~86 ms `GetVisibilityTestResult` spin!<br>**~5.2–6.0 fps** |
+| **Wave 6A** *(Hybrid VMX x87 FV)* | **Per-block Hybrid FV / Double x87 (`xbeloader/cpu/jit/jit.c`)**: Keep 1 mode bit in `r15` (`X87_META`: 0=FV in `v12..v19`, 1=Double in `f14..f21`). At `translate()`, scan `ops[0..n-1]`: blocks with **no** `m64`/`FILD`/`FISTP`/`FCW` ops compile with `emit_x87_fv` (`mem_fv` `lvx+lvsl+vperm`, **0 LHS!**); blocks touching `m64`/`FILD`/`FISTP` compile with exact 53-bit `emit_x87`. At block's first x87 op, if `full == 0` just set mode bit (0 cost); only if non-empty stack mismatches mode, call shared 8-slot `s_fv_to_dbl` / `s_dbl_to_fv` trampoline. Keeps 64-bit timers 100% exact while eliminating 37-cycle LHS across all 3D math! Must pass full `cpu/jit/qemu/check.sh`. | `t0` `185 → ~115 ms`<br>(~125 MIPS)<br>**~8.5–9.5 fps** |
+| **Wave 6B** *(JIT Memory + L1I)* | 1. **Hot/Cold code pool split (`jit.c`)**: Carve `.jit` into 24 KB chunks (8 KB hot code arena + 16 KB cold stub arena within ±32 KB `bc` reach) — packs hot blocks 4–6× denser in Xenon's 32 KB L1I with zero extra hot insns.<br>2. **Per-block base-register range hoisting (`jit.c`)**: Pre-scan `ops[]` for `[B + disp]` (`ESP`/`EBP`/struct bases) and `push`/`pop` sequences; emit **one** `[min_disp, max_disp]` RAM check per unmodified base run, then emit `addi` + `lwbrx`/`stwbrx` (2 insns, 0 branches, 0 stubs instead of 7 insns + branch + 12-word stub!).<br>3. **Tighten unchecked `mem_op` + `RBUD`**: Keep guest GPRs 32-bit clean or hoist `clr32` before `cmplw`; compare against a register holding `0x03FE0000` (`addis`+`cmplw` = 2 insns); only emit `RBUD` check on backward branches / `CALL` / `RET` / indirect jumps (not straight-line blocks). | `t0` `115 → ~68 ms`<br>(~210 MIPS)<br>**~14–16 fps** |
+| **Wave 6C** *(Control Flow & Final Push)* | 1. **8-entry inline Return Address Stack** in `X86` / stack frame (replaces 1-deep `mfctr`/`beqlr` that misses on every non-leaf `ret`) + **1-entry monomorphic inline cache on `K_CALLI`** (C++ virtual methods: compare target EIP to cached EIP, direct `b` on hit).<br>2. **Inter-block flag liveness peek**: peek 1–2 insns at static `JMP`/`CALL` targets to avoid saving dead `LK/LA/LB/LR` before jumps/calls.<br>3. **Short superblocks / tail-inlining** for hot short `JMP`/taken branches (reduces `x87_end` flushes).<br>4. **Parallel JIT** (remove `t0` lock waits/handoffs) + remaining generic D3D8/CRT math hooks (`sin`/`cos`/`sqrt` if hot after Wave 6A). | `t0` `68 → ~48–55 ms`<br>(~260–300 MIPS)<br>**~18–21 fps** |
+
+### Console Hardware Microbenchmark (`tmp/jit_bench_dec9_full.log`, 2026-12-09 on real Xenon 3.2 GHz)
+- Loop `0x73FF6` (24 x86 insns/iter, x87 float math):
+  - `double precision (strict)`: **1,628 cycles/iter** (`508.7 ns`)
+  - `double, fast FP (current default RECOMP_JIT_FAST_FP=1)`: **1,042 cycles/iter** (`325.5 ns`)
+  - **`VMX splatted x87 (FV mode)`**: **555 cycles/iter** (`173.5 ns`) — **1.88× faster right out of the box**! (Remaining ~555 cycles = `mem_fv`'s per-op 12-insn range/align check + `lvx`/`lvsl`/`vperm`, which Wave 6B's base-check hoisting shrinks further.)
+  - `gcc, similar math`: **26 cycles/iter** (`8.0 ns`)
+  - Load-hit-store (`stw` + `lfs` same word): **38 cycles** (`15.0 ns` vs `3.1 ns`).
+
+### Console State & Next Session Quick-Start
+- **Console is clean in Aurora** (`192.168.1.65`, XBDM + FTP verified working) with original clean `xeloader.cfg` restored (`RECOMP_EXIT_AFTER=0`, `RECOMP_VK_STATS=1`, `RECOMP_INTERP_STATS=1`, no pad script).
+- **Recommended first task for next session:** Implement **Wave 5A** (takes ~30 min, immediate verifiable FPS gain on `jit.c:5285` + `_ftol2`/`_stricmp` + `nv2a_vk.c` setup/gather), verify with `cpu/jit/qemu/check.sh` and real console Balmora run, then move straight into **Wave 5B** (GPU Static VB Cache) and **Wave 6A** (Hybrid VMX x87 FV mode).
+
+---
 
 ## 00. LATEST Update 2026-12-07 late (Claude, continuing agy) -- read first
 

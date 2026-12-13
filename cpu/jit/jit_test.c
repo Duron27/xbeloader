@@ -729,10 +729,14 @@ int main(int argc, char **argv)
     }
     s_fuzz_sane = getenv("JIT_FUZZ_SANE") && atoi(getenv("JIT_FUZZ_SANE"));
     if (getenv("JIT_PROF") && atoi(getenv("JIT_PROF"))) jit_options |= JIT_OPT_PROF;
+    if (getenv("JIT_PTIME") && atoi(getenv("JIT_PTIME")) && (jit_options & JIT_OPT_PROF)) jit_ptime = 1;
     if (getenv("JIT_FAST_FP") && atoi(getenv("JIT_FAST_FP"))) {
+        int fpm = atoi(getenv("JIT_FAST_FP"));
         jit_options |= JIT_OPT_FAST_FP;     /* expect mismatches on NaN / infinity / denormal cases only */
-        if (atoi(getenv("JIT_FAST_FP")) >= 2)
+        if (fpm == 2)
             jit_options |= JIT_OPT_X87_VMX;
+        else if (fpm >= 3)
+            jit_options |= JIT_OPT_X87_HYBRID;
     }
     if (argc > 2 && !strcmp(argv[1], "vec"))
         return vec(argv[2], &g);
@@ -745,7 +749,11 @@ int main(int argc, char **argv)
     if (argc > 1 && !strcmp(argv[1], "chain"))
         return chain(&g);
     if (argc > 1 && !strcmp(argv[1], "bench"))
-        return bench(&g, argc > 2 ? (uint32_t)atoi(argv[2]) : 1000000);
+    {
+        int rc = bench(&g, argc > 2 ? (uint32_t)atoi(argv[2]) : 1000000);
+        if (jit_ptime) jit_report(report_line);
+        return rc;
+    }
     if (argc > 1 && !strcmp(argv[1], "fuzz"))
         return fuzz(&g, argc > 2 ? (unsigned)atoi(argv[2]) : 10000, argc > 3 ? (uint32_t)atoi(argv[3]) : 1);
     fprintf(stderr, "usage: jit_test vec <vectors.bin> | fuzz [n] [seed]\n");
